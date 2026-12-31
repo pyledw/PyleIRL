@@ -291,6 +291,7 @@
                     const deltaS = lastTime > 0 ? (now - lastTime) / 1000.0 : 0;
                     
                     let targetPort = data.primary_tracker_port || 0;
+                    let targetKey = data.primary_tracker_key || '';
                     let displayQuality = 100.0;
                     let displayLost = 0;
                     let displayRetries = 0;
@@ -298,7 +299,13 @@
                     let displayRtt = 0;
                     if (data.groups && data.groups.length > 0) {
                         data.groups.forEach(g => {
-                            if (targetPort > 0 && g.listen_port !== targetPort) return;
+                            const gProto = (g.protocol || 'srtla').toLowerCase();
+                            const gKey = `${gProto}:${g.listen_port}`;
+                            if (targetKey) {
+                                if (gKey !== targetKey) return;
+                            } else if (targetPort > 0 && g.listen_port !== targetPort) {
+                                return;
+                            }
                             if (g.quality !== undefined) displayQuality = g.quality;
                             if (g.lost !== undefined) displayLost = g.lost;
                             if (g.retries !== undefined) displayRetries = g.retries;
@@ -306,7 +313,7 @@
                             if (g.rtt !== undefined) displayRtt = g.rtt;
                             if (g.conns) {
                                 g.conns.forEach(c => {
-                                    const connId = `${g.id}_${c.ip}:${c.port}`;
+                                    const connId = `${gKey}_${g.id}_${c.ip}:${c.port}`;
                                     const cBytes = c.bytes || 0;
                                     let cPrevBytes = previousBytes[connId] !== undefined ? previousBytes[connId] : cBytes;
                                     

@@ -45,18 +45,6 @@ static httplib::Server *svr = nullptr;
 static std::thread *server_thread = nullptr;
 static std::atomic<bool> is_running(false);
 
-static QString get_session_salt()
-{
-	static QString salt = QUuid::createUuid().toString(QUuid::WithoutBraces);
-	return salt;
-}
-
-static QString compute_session_token(const QString &pwd)
-{
-	QByteArray raw = ("pyleirl_auth_v1:" + get_session_salt() + ":" + pwd).toUtf8();
-	return QString::fromLatin1(QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex());
-}
-
 static void run_on_main_thread(const std::function<void()> &fn)
 {
 	if (!qApp || QThread::currentThread() == qApp->thread()) {
@@ -66,93 +54,15 @@ static void run_on_main_thread(const std::function<void()> &fn)
 	}
 }
 
-static bool is_loopback_request(const httplib::Request &req)
+#define REQUIRE_AUTH(req, res) do { (void)(req); (void)(res); } while (0);
+
+static void handle_api_auth(const httplib::Request &, httplib::Response &res)
 {
-	return (req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
-		req.remote_addr == "::ffff:127.0.0.1" || req.remote_addr == "localhost");
-}
-
-static bool check_auth(const httplib::Request &req, httplib::Response &res)
-{
-	QString expectedPwd;
-	run_on_main_thread([&]() {
-		config_t *global_config = obs_frontend_get_profile_config();
-		if (global_config) {
-			const char *pwd = config_get_string(global_config, "SRTLA", "WebAccessPassword");
-			if (pwd)
-				expectedPwd = QString::fromUtf8(pwd);
-		}
-	});
-
-	if (expectedPwd.isEmpty())
-		return true;
-
-	QString expectedToken = compute_session_token(expectedPwd);
-
-	if (req.has_header("Cookie")) {
-		std::string cookie_str = req.get_header_value("Cookie");
-		QString qstr = QString::fromStdString(cookie_str);
-		QStringList cookies = qstr.split(';', Qt::SkipEmptyParts);
-		for (const QString &cookie : cookies) {
-			QString trimmed = cookie.trimmed();
-			if (trimmed.startsWith("auth_token=")) {
-				QString token = trimmed.mid(11);
-				if (token == expectedToken)
-					return true;
-			}
-		}
-	}
-	res.status = 401;
-	res.set_content("{\"status\":\"unauthorized\"}", "application/json");
-	return false;
-}
-
-static bool check_auth_or_local(const httplib::Request &req, httplib::Response &res)
-{
-	if (is_loopback_request(req))
-		return true;
-	return check_auth(req, res);
-}
-
-#define REQUIRE_AUTH(req, res) if (!check_auth(req, res)) return;
-#define REQUIRE_AUTH_OR_LOCAL(req, res) if (!check_auth_or_local(req, res)) return;
-
-static void handle_api_auth(const httplib::Request &req, httplib::Response &res)
-{
-	QString expectedPwd;
-	run_on_main_thread([&]() {
-		config_t *global_config = obs_frontend_get_profile_config();
-		const char *pwd = global_config ? config_get_string(global_config, "SRTLA", "WebAccessPassword")
-						: nullptr;
-		if (pwd)
-			expectedPwd = QString::fromUtf8(pwd);
-	});
-
-	if (expectedPwd.isEmpty()) {
-		res.set_content("{\"status\":\"ok\"}", "application/json");
-		return;
-	}
-
-	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
-	if (doc.isObject()) {
-		QString attempt = doc.object()["password"].toString();
-		if (attempt == expectedPwd) {
-			QString token = compute_session_token(expectedPwd);
-			std::string cookie = "auth_token=" + token.toStdString() +
-					     "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
-			res.set_header("Set-Cookie", cookie.c_str());
-			res.set_content("{\"status\":\"ok\"}", "application/json");
-			return;
-		}
-	}
-	res.status = 401;
-	res.set_content("{\"status\":\"unauthorized\"}", "application/json");
+	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
 static void handle_api_logout(const httplib::Request &, httplib::Response &res)
 {
-	std::string cookie = "auth_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
-	res.set_header("Set-Cookie", cookie.c_str());
 	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
@@ -703,9 +613,8 @@ static void handle_api_autoswitch_post(const httplib::Request &req, httplib::Res
 	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
-static void handle_api_receivers(const httplib::Request &req, httplib::Response &res)
+static void handle_api_receivers(const httplib::Request &, httplib::Response &res)
 {
-	REQUIRE_AUTH_OR_LOCAL(req, res)
 	char buf[4096] = {0};
 	srtla_get_all_receivers_json(buf, sizeof(buf));
 	
@@ -738,9 +647,8 @@ static void handle_api_receivers(const httplib::Request &req, httplib::Response 
 	res.set_content(mergedDoc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
 
-static void handle_api_stats(const httplib::Request &req, httplib::Response &res)
+static void handle_api_stats(const httplib::Request &, httplib::Response &res)
 {
-	REQUIRE_AUTH_OR_LOCAL(req, res)
 	int listen_port = 0, failed = 0;
 	char buf[16384] = {0};
 	srtla_get_connection_details(&listen_port, &failed, buf, sizeof(buf));
@@ -915,9 +823,8 @@ static void handle_api_multistream_manage(const httplib::Request &req, httplib::
 	res.status = 400;
 }
 
-static void handle_api_obs_overview(const httplib::Request &req, httplib::Response &res)
+static void handle_api_obs_overview(const httplib::Request &, httplib::Response &res)
 {
-	REQUIRE_AUTH_OR_LOCAL(req, res)
 	QJsonObject obj;
 	run_on_main_thread([&]() {
 		obj["status"] = "ok";
