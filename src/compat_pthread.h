@@ -2,6 +2,11 @@
 #define COMPAT_PTHREAD_H
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <process.h>
 #include <stdlib.h>
@@ -10,6 +15,17 @@ typedef HANDLE compat_pthread_t;
 typedef SRWLOCK compat_pthread_mutex_t;
 
 #define COMPAT_PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+
+static inline int compat_pthread_mutex_init(compat_pthread_mutex_t *mutex, const void *attr) {
+    (void)attr;
+    InitializeSRWLock(mutex);
+    return 0;
+}
+
+static inline int compat_pthread_mutex_destroy(compat_pthread_mutex_t *mutex) {
+    (void)mutex;
+    return 0;
+}
 
 static inline int compat_pthread_mutex_lock(compat_pthread_mutex_t *mutex) {
     AcquireSRWLockExclusive(mutex);
@@ -62,6 +78,8 @@ static inline int compat_pthread_join(compat_pthread_t thread, void **retval) {
 #undef PTHREAD_MUTEX_INITIALIZER
 #endif
 #define PTHREAD_MUTEX_INITIALIZER COMPAT_PTHREAD_MUTEX_INITIALIZER
+#define pthread_mutex_init compat_pthread_mutex_init
+#define pthread_mutex_destroy compat_pthread_mutex_destroy
 #define pthread_mutex_lock compat_pthread_mutex_lock
 #define pthread_mutex_unlock compat_pthread_mutex_unlock
 #define pthread_create compat_pthread_create

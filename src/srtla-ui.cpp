@@ -35,6 +35,7 @@ extern "C" {
 void srtla_get_connection_stats(bool *is_listening, int *active_groups, int *active_connections);
 void srtla_get_connection_details(int *listen_port, int *failed_conns, char *out_buffer, int max_len);
 void srtla_get_all_receivers_json(char *out_buffer, int max_len);
+uint64_t srtla_get_total_bytes(int listen_port);
 void srtla_force_start_by_name(const char *name);
 void srtla_force_stop_by_name(const char *name);
 void srtla_force_restart_by_name(const char *name);
@@ -44,11 +45,11 @@ char *srtla_get_frpc_path(void);
 bool srtla_is_audio_starved(int listen_port);
 extern "C" bool srtla_is_media_playing(int listen_port);
 extern "C" bool rist_is_media_playing(int listen_port);
-void srtla_auto_recover_hung_sources();
 
 void rist_get_connection_stats(bool *is_listening, int *active_groups, int *active_connections);
 void rist_get_connection_details(char *out_buffer, int max_len);
 void rist_get_all_receivers_json(char *out_buffer, int max_len);
+uint64_t rist_get_total_bytes(int listen_port);
 void rist_force_start_by_name(const char *name);
 void rist_force_stop_by_name(const char *name);
 void rist_force_restart_by_name(const char *name);
@@ -310,8 +311,6 @@ void SrtlaStatusWidget::updateStatus()
 		int failed_conns = 0;
 		char details_buffer[16384] = {0};
 		char receivers_buffer[4096] = {0};
-
-		srtla_auto_recover_hung_sources();
 
 		srtla_get_connection_stats(&is_listening, &groups, &connections);
 		srtla_get_connection_details(&listen_port, &failed_conns, details_buffer, sizeof(details_buffer));
@@ -1082,6 +1081,15 @@ SrtlaAutoSwitchDialog::SrtlaAutoSwitchDialog(QWidget *parent) : QDialog(parent)
 	returnDelay->setSuffix(" seconds");
 	returnDelay->setValue(5); // Default 5 seconds
 
+	primaryReceiverBox = new QComboBox();
+	primaryReceiverBox->addItem("Auto (First Active Receiver)", "");
+
+	backupReceiverBox = new QComboBox();
+	backupReceiverBox->addItem("None", "");
+
+	backupSceneBox = new QComboBox();
+	backupSceneBox->addItem("(Same Scene / No Scene Change)", "");
+
 	failoverSceneBox = new QComboBox();
 
 	// Populate scenes
@@ -1129,15 +1137,41 @@ SrtlaAutoSwitchDialog::SrtlaAutoSwitchDialog(QWidget *parent) : QDialog(parent)
 		&availableAudioSources);
 	availableAudioSources.sort();
 
+	// Populate SRTLA & RIST receivers specifically
+	obs_enum_sources(
+		[](void *data, obs_source_t *source) {
+			QStringList *list = static_cast<QStringList *>(data);
+			const char *id = obs_source_get_id(source);
+			if (id && (strcmp(id, "srtla_source") == 0 || strcmp(id, "rist_source") == 0)) {
+				const char *name = obs_source_get_name(source);
+				if (name) {
+					QString nameStr = QString::fromUtf8(name);
+					if (!list->contains(nameStr))
+						list->append(nameStr);
+				}
+			}
+			return true;
+		},
+		&availableReceivers);
+	availableReceivers.sort();
+
+	for (const QString &recName : availableReceivers) {
+		primaryReceiverBox->addItem(recName, recName);
+		backupReceiverBox->addItem(recName, recName);
+	}
+
 	for (const QString &sceneName : availableScenes) {
-		// primarySceneBox is gone
+		backupSceneBox->addItem(sceneName, sceneName);
 		failoverSceneBox->addItem(sceneName);
 	}
 
 	sceneLayout->addRow("Enable Media Auto-Switch:", enableAutoSwitch);
+	sceneLayout->addRow("Primary Receiver:", primaryReceiverBox);
+	sceneLayout->addRow("Backup Receiver (Optional):", backupReceiverBox);
+	sceneLayout->addRow("Backup Receiver Scene:", backupSceneBox);
 	sceneLayout->addRow("Failover (Disconnected) Scene:", failoverSceneBox);
-	sceneLayout->addRow("Switch Delay (Failover only):", switchDelay);
-	sceneLayout->addRow("Return Delay (Restore Live):", returnDelay);
+	sceneLayout->addRow("Switch Delay (Failover / Backup):", switchDelay);
+	sceneLayout->addRow("Return Delay (Restore Primary):", returnDelay);
 
 	noFailoverList = new QListWidget();
 	noFailoverList->setMaximumHeight(120);
@@ -1240,6 +1274,24 @@ SrtlaAutoSwitchDialog::SrtlaAutoSwitchDialog(QWidget *parent) : QDialog(parent)
 			returnDelay->setValue(rDelay);
 		} else {
 			returnDelay->setValue(5);
+		}
+
+		const char *primaryRecStr = config_get_string(global_config, "SRTLA_AutoSwitch", "PrimaryReceiver");
+		if (primaryRecStr && *primaryRecStr) {
+			int idx = primaryReceiverBox->findData(QString::fromUtf8(primaryRecStr));
+			if (idx >= 0) primaryReceiverBox->setCurrentIndex(idx);
+		}
+
+		const char *backupRecStr = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupReceiver");
+		if (backupRecStr && *backupRecStr) {
+			int idx = backupReceiverBox->findData(QString::fromUtf8(backupRecStr));
+			if (idx >= 0) backupReceiverBox->setCurrentIndex(idx);
+		}
+
+		const char *backupSceneStr = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupScene");
+		if (backupSceneStr && *backupSceneStr) {
+			int idx = backupSceneBox->findData(QString::fromUtf8(backupSceneStr));
+			if (idx >= 0) backupSceneBox->setCurrentIndex(idx);
 		}
 
 		const char *failoverStr = config_get_string(global_config, "SRTLA_AutoSwitch", "FailoverScene");
@@ -1410,6 +1462,12 @@ void SrtlaAutoSwitchDialog::saveSettings()
 		config_set_bool(global_config, "SRTLA_AutoSwitch", "Enabled", enableAutoSwitch->currentIndex() == 1);
 		config_set_int(global_config, "SRTLA_AutoSwitch", "Delay", switchDelay->value());
 		config_set_int(global_config, "SRTLA_AutoSwitch", "ReturnDelay", returnDelay->value());
+		config_set_string(global_config, "SRTLA_AutoSwitch", "PrimaryReceiver",
+				  primaryReceiverBox->currentData().toString().toUtf8().constData());
+		config_set_string(global_config, "SRTLA_AutoSwitch", "BackupReceiver",
+				  backupReceiverBox->currentData().toString().toUtf8().constData());
+		config_set_string(global_config, "SRTLA_AutoSwitch", "BackupScene",
+				  backupSceneBox->currentData().toString().toUtf8().constData());
 		config_set_string(global_config, "SRTLA_AutoSwitch", "FailoverScene", failoverSceneBox->currentText().toUtf8().constData());
 
 		config_set_bool(global_config, "SRTLA_AutoSwitch", "VisEnabled", enableVisSwitch->currentIndex() == 1);
@@ -1638,13 +1696,18 @@ void SrtlaAutoSwitcher::handleFrontendEvent(enum obs_frontend_event event, void 
 		obs_source_t *currentScene = obs_frontend_get_current_scene();
 		const char *currentName = currentScene ? obs_source_get_name(currentScene) : nullptr;
 
-		if (currentName && QString::fromUtf8(currentName) != switcher->failoverScene) {
-			// User manually navigated away from the auto-switched scene.
-			// Reset state so we are back in "manual" mode.
-			switcher->originalSceneName = "";
-			switcher->isCurrentlyFailover = false;
-			switcher->matchDurationCounter = 0;
-			switcher->recoveryDurationCounter = 0;
+		if (currentName) {
+			QString currStr = QString::fromUtf8(currentName);
+			if (currStr != switcher->failoverScene &&
+			    (switcher->backupScene.isEmpty() || currStr != switcher->backupScene)) {
+				// User manually navigated away from the auto-switched scene.
+				// Reset state so we are back in "manual" mode.
+				switcher->originalSceneName = "";
+				switcher->isCurrentlyFailover = false;
+				switcher->isCurrentlyOnBackupScene = false;
+				switcher->matchDurationCounter = 0;
+				switcher->recoveryDurationCounter = 0;
+			}
 		}
 		if (currentScene)
 			obs_source_release(currentScene);
@@ -1658,26 +1721,35 @@ void SrtlaAutoSwitcher::handleFrontendEvent(enum obs_frontend_event event, void 
 	}
 }
 
-static int getListenPortForSource(const QString &sourceName)
+static QString getReceiverKeyForSource(const QString &sourceName, int *outPort = nullptr)
 {
-	int port = 5000;
-	if (sourceName.isEmpty()) return port;
+	if (outPort) *outPort = 0;
+	if (sourceName.isEmpty()) return QString();
 
+	QString key;
 	obs_source_t *src = obs_get_source_by_name(sourceName.toUtf8().constData());
 	if (src) {
+		const char *id = obs_source_get_id(src);
+		QString proto = (id && strcmp(id, "rist_source") == 0) ? "rist" : "srtla";
 		obs_data_t *settings = obs_source_get_settings(src);
 		if (settings) {
 			int p = (int)obs_data_get_int(settings, "listen_port");
-			if (p > 0) port = p;
+			if (p > 0) {
+				key = proto + ":" + QString::number(p);
+				if (outPort) *outPort = p;
+			}
 			obs_data_release(settings);
 		}
 		obs_source_release(src);
 	}
-	return port;
+	return key;
 }
 
 void SrtlaAutoSwitcher::loadRules()
 {
+	preferredPrimaryReceiver = "";
+	preferredBackupReceiver = "";
+	backupScene = "";
 	failoverScene = "";
 	visibilityRules.clear();
 	volumeRules.clear();
@@ -1685,6 +1757,14 @@ void SrtlaAutoSwitcher::loadRules()
 
 	config_t *global_config = obs_frontend_get_profile_config();
 	if (global_config) {
+		const char *primRecStr = config_get_string(global_config, "SRTLA_AutoSwitch", "PrimaryReceiver");
+		if (primRecStr) preferredPrimaryReceiver = QString::fromUtf8(primRecStr);
+
+		const char *backRecStr = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupReceiver");
+		if (backRecStr) preferredBackupReceiver = QString::fromUtf8(backRecStr);
+
+		const char *backSceneStr = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupScene");
+		if (backSceneStr) backupScene = QString::fromUtf8(backSceneStr);
 
 		const char *failoverStr = config_get_string(global_config, "SRTLA_AutoSwitch", "FailoverScene");
 		if (failoverStr) failoverScene = QString::fromUtf8(failoverStr);
@@ -1757,8 +1837,12 @@ void SrtlaAutoSwitcher::start()
 {
 	loadRules();
 	isCurrentlyFailover = false;
+	isCurrentlyOnBackupScene = false;
 	matchDurationCounter = 0;
 	recoveryDurationCounter = 0;
+	receiverPrevTotalBytes.clear();
+	networkDeadDurationMs.clear();
+	bitrateClock.restart();
 
 	currentMatchedVisRules.clear();
 	currentlyAppliedVisRules.clear();
@@ -1964,185 +2048,174 @@ void SrtlaAutoSwitcher::checkBitrate()
 		volMatchDurationCounter = 0;
 	}
 
-	// 2. SRTLA Bitrate-based Automation (Scene Auto-Switcher & KBPS Source Visibility)
+	// 2. SRTLA / RIST Bitrate & Health Automation (Scene Auto-Switcher & KBPS Source Visibility)
 	if ((!enabled || failoverScene.isEmpty()) && (!visEnabled || visibilityRules.isEmpty())) {
 		isCurrentlyFailover = false;
+		isCurrentlyOnBackupScene = false;
 		matchDurationCounter = 0;
 		currentMatchedVisRules.clear();
 		visMatchDurationCounter = 0;
 		return;
 	}
 
-	// Fetch stats
-	bool is_listening = false;
-	int groups = 0;
-	int connections = 0;
-	int listen_port = 0;
-	int failed_conns = 0;
-	char details_buffer[16384] = {0};
-	char rist_details_buffer[16384] = {0};
+	qint64 elapsedMs = bitrateClock.isValid() ? bitrateClock.restart() : 1000;
+	if (elapsedMs <= 0 || elapsedMs > 10000)
+		elapsedMs = 1000;
 
-	srtla_get_connection_stats(&is_listening, &groups, &connections);
-	srtla_get_connection_details(&listen_port, &failed_conns, details_buffer, sizeof(details_buffer));
-	
-	bool rist_listening = false;
-	int rist_groups = 0;
-	int rist_conns = 0;
-	rist_get_connection_stats(&rist_listening, &rist_groups, &rist_conns);
-	rist_get_connection_details(rist_details_buffer, sizeof(rist_details_buffer));
-	
-	is_listening = is_listening || rist_listening;
+	// Enumerate all configured SRTLA & RIST receivers and compute exact monotonic byte-delta Kbps per (protocol:port)
+	struct ReceiverSnapshot {
+		QString key;
+		QString name;
+		QString proto;
+		int port = 0;
+		bool running = false;
+		bool mediaPlaying = false;
+		double kbps = 0.0;
+	};
+	QMap<QString, ReceiverSnapshot> receivers;
 
-	if (!is_listening && activePrimaryPort <= 0) {
+	auto ingestReceiversJson = [&](const char *jsonBuf, const QString &defaultProto) {
+		QJsonDocument rDoc = QJsonDocument::fromJson(QByteArray(jsonBuf));
+		if (!rDoc.isArray())
+			return;
+		for (const auto &val : rDoc.array()) {
+			QJsonObject obj = val.toObject();
+			int p = obj["listen_port"].toInt();
+			if (p <= 0)
+				continue;
+			QString proto = obj["protocol"].toString(defaultProto).toLower();
+			QString key = proto + ":" + QString::number(p);
+
+			ReceiverSnapshot snap;
+			snap.key = key;
+			snap.name = obj["name"].toString();
+			snap.proto = proto;
+			snap.port = p;
+			snap.running = obj["running"].toBool();
+
+			uint64_t totalBytes = (proto == "rist") ? rist_get_total_bytes(p) : srtla_get_total_bytes(p);
+			if (receiverPrevTotalBytes.contains(key)) {
+				uint64_t prev = receiverPrevTotalBytes.value(key);
+				if (totalBytes >= prev) {
+					snap.kbps = ((double)(totalBytes - prev) * 8.0) / (double)elapsedMs;
+				}
+			}
+			receiverPrevTotalBytes[key] = totalBytes;
+
+			snap.mediaPlaying = (proto == "rist") ? rist_is_media_playing(p) : srtla_is_media_playing(p);
+
+			if (snap.kbps < 1.0) {
+				networkDeadDurationMs[key] = networkDeadDurationMs.value(key, 0) + (int)elapsedMs;
+			} else {
+				networkDeadDurationMs[key] = 0;
+			}
+
+			receivers.insert(key, snap);
+		}
+	};
+
+	char srtla_rec_buf[4096] = {0};
+	char rist_rec_buf[4096] = {0};
+	srtla_get_all_receivers_json(srtla_rec_buf, sizeof(srtla_rec_buf));
+	rist_get_all_receivers_json(rist_rec_buf, sizeof(rist_rec_buf));
+	ingestReceiversJson(srtla_rec_buf, "srtla");
+	ingestReceiversJson(rist_rec_buf, "rist");
+
+	// Prune stale keys for deleted receivers
+	for (auto it = receiverPrevTotalBytes.begin(); it != receiverPrevTotalBytes.end();) {
+		if (!receivers.contains(it.key())) {
+			networkDeadDurationMs.remove(it.key());
+			it = receiverPrevTotalBytes.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	bool anyRunning = false;
+	for (auto it = receivers.constBegin(); it != receivers.constEnd(); ++it) {
+		if (it.value().running) {
+			anyRunning = true;
+			break;
+		}
+	}
+
+	if (!anyRunning && activePrimaryKey.isEmpty()) {
 		isCurrentlyFailover = false;
+		isCurrentlyOnBackupScene = false;
 		matchDurationCounter = 0;
 		currentMatchedVisRules.clear();
 		visMatchDurationCounter = 0;
 		return;
 	}
 
-	QMap<int, double> portTotalKbps;
-	int activeGroupsWithData = 0;
+	auto isReceiverHealthy = [&](const QString &key) -> bool {
+		if (key.isEmpty() || !receivers.contains(key))
+			return false;
+		const ReceiverSnapshot &s = receivers[key];
+		bool netStopped = !s.running || (networkDeadDurationMs.value(key, 0) >= 2000);
+		return s.mediaPlaying && !netStopped;
+	};
 
-	QJsonDocument doc = QJsonDocument::fromJson(QByteArray(details_buffer));
-	QJsonDocument ristDoc = QJsonDocument::fromJson(QByteArray(rist_details_buffer));
-	
-	QJsonArray allGroupsArray;
-	if (doc.isObject()) {
-		QJsonArray srtlaGroups = doc.object()["groups"].toArray();
-		for (int i = 0; i < srtlaGroups.size(); i++) allGroupsArray.append(srtlaGroups[i]);
-	}
-	if (ristDoc.isObject()) {
-		QJsonArray ristGroups = ristDoc.object()["groups"].toArray();
-		for (int i = 0; i < ristGroups.size(); i++) allGroupsArray.append(ristGroups[i]);
-	}
+	QString configuredPrimaryKey = getReceiverKeyForSource(preferredPrimaryReceiver);
+	QString configuredBackupKey = getReceiverKeyForSource(preferredBackupReceiver);
 
-	for (int i = 0; i < allGroupsArray.size(); i++) {
-		QJsonObject gObj = allGroupsArray[i].toObject();
-		int gPort = gObj["listen_port"].toInt();
-		QString groupIdStr = QString::number(gObj["id"].toVariant().toULongLong());
-
-		QJsonArray connsArray = gObj["conns"].toArray();
-		double calculatedSumKbps = 0.0;
-		for (int j = 0; j < connsArray.size(); j++) {
-			QJsonObject cObj = connsArray[j].toObject();
-			QString ip = cObj["ip"].toString();
-			QString port = QString::number(cObj["port"].toInt());
-			QString connIdStr = QString::number(gPort) + "_" + groupIdStr + "_" + ip + ":" + port;
-
-			uint64_t cBytes = cObj["bytes"].toVariant().toULongLong();
-			uint64_t cPrevBytes = previousBytes.value(connIdStr, cBytes);
-			if (cBytes < cPrevBytes) {
-				cPrevBytes = cBytes;
-			}
-			previousBytes[connIdStr] = cBytes;
-
-			// We check every 1 second here
-			double cKbps = ((cBytes - cPrevBytes) * 8.0) / 1000.0 / 1.0;
-			calculatedSumKbps += cKbps;
+	// Select / update active tracked receiver key
+	QString desiredKey = activePrimaryKey;
+	if (!configuredPrimaryKey.isEmpty()) {
+		// Explicit Primary -> Backup priority mode
+		if (desiredKey.isEmpty()) {
+			desiredKey = configuredPrimaryKey;
 		}
-
-		portTotalKbps[gPort] += calculatedSumKbps;
-		activeGroupsWithData++;
-	}
-
-	// Clean up previousBytes for disconnected groups
-	if (activeGroupsWithData == 0) {
-		previousBytes.clear();
-	}
-
-	// Dynamically track primary source based on media playing state or active network stream
-	bool currentPrimaryActive = false;
-	if (activePrimaryPort > 0 &&
-	    (srtla_is_media_playing(activePrimaryPort) || rist_is_media_playing(activePrimaryPort) ||
-	     portTotalKbps.value(activePrimaryPort, 0.0) > 10.0)) {
-		currentPrimaryActive = true;
-	}
-
-	int newPrimaryPort = 0;
-	// First priority: any port that is actively playing media AND receiving network data
-	for (auto it = portTotalKbps.begin(); it != portTotalKbps.end(); ++it) {
-		if (it.value() > 10.0 && (srtla_is_media_playing(it.key()) || rist_is_media_playing(it.key()))) {
-			if (it.key() == activePrimaryPort) {
-				newPrimaryPort = activePrimaryPort;
-				break;
-			}
-			if (newPrimaryPort == 0) {
-				newPrimaryPort = it.key();
+	} else {
+		// Auto mode: stick with activePrimaryKey while it remains active, otherwise lock onto first healthy receiver
+		bool currentStillActive = false;
+		if (!activePrimaryKey.isEmpty() && receivers.contains(activePrimaryKey)) {
+			const auto &cur = receivers[activePrimaryKey];
+			if (cur.mediaPlaying || cur.kbps > 10.0) {
+				currentStillActive = true;
 			}
 		}
-	}
-
-	if (!currentPrimaryActive && newPrimaryPort == 0) {
-		for (auto it = portTotalKbps.begin(); it != portTotalKbps.end(); ++it) {
-			if (srtla_is_media_playing(it.key()) || rist_is_media_playing(it.key()) || it.value() > 10.0) {
-				newPrimaryPort = it.key();
-				break;
+		if (!currentStillActive) {
+			QString candidate;
+			// Prefer non-backup healthy receivers first if a backup receiver is specified
+			for (auto it = receivers.constBegin(); it != receivers.constEnd(); ++it) {
+				if (it.key() == configuredBackupKey)
+					continue;
+				if (it.value().mediaPlaying && it.value().kbps > 10.0) {
+					candidate = it.key();
+					break;
+				}
 			}
-		}
-
-		// Also check all configured receivers in case a receiver is playing before its first group stats tick
-		if (newPrimaryPort == 0) {
-			char rec_buf[4096] = {0};
-			srtla_get_all_receivers_json(rec_buf, sizeof(rec_buf));
-			QJsonDocument rDoc = QJsonDocument::fromJson(QByteArray(rec_buf));
-			if (rDoc.isArray()) {
-				for (const auto &val : rDoc.array()) {
-					int p = val.toObject()["listen_port"].toInt();
-					if (p > 0 && srtla_is_media_playing(p)) {
-						newPrimaryPort = p;
+			if (candidate.isEmpty() && !configuredBackupKey.isEmpty() &&
+			    receivers.contains(configuredBackupKey) &&
+			    (receivers[configuredBackupKey].mediaPlaying || receivers[configuredBackupKey].kbps > 10.0)) {
+				candidate = configuredBackupKey;
+			}
+			if (candidate.isEmpty()) {
+				for (auto it = receivers.constBegin(); it != receivers.constEnd(); ++it) {
+					if (it.value().mediaPlaying || it.value().kbps > 10.0) {
+						candidate = it.key();
 						break;
 					}
 				}
 			}
-		}
-		if (newPrimaryPort == 0) {
-			char rec_buf[4096] = {0};
-			rist_get_all_receivers_json(rec_buf, sizeof(rec_buf));
-			QJsonDocument rDoc = QJsonDocument::fromJson(QByteArray(rec_buf));
-			if (rDoc.isArray()) {
-				for (const auto &val : rDoc.array()) {
-					int p = val.toObject()["listen_port"].toInt();
-					if (p > 0 && rist_is_media_playing(p)) {
-						newPrimaryPort = p;
-						break;
-					}
-				}
+			if (!candidate.isEmpty()) {
+				desiredKey = candidate;
 			}
 		}
 	}
 
-	if (newPrimaryPort > 0 && newPrimaryPort != activePrimaryPort) {
-		activePrimaryPort = newPrimaryPort;
+	if (!desiredKey.isEmpty() && desiredKey != activePrimaryKey && receivers.contains(desiredKey)) {
+		activePrimaryKey = desiredKey;
+		activePrimaryPort = receivers[desiredKey].port;
+		activePrimarySource = receivers[desiredKey].name;
 		matchDurationCounter = 0;
 		recoveryDurationCounter = 0;
-		networkDeadDurationMs[activePrimaryPort] = 0;
-
-		struct PortContext {
-			int searchPort;
-			QString name;
-		} ctx;
-		ctx.searchPort = newPrimaryPort;
-
-		obs_enum_sources([](void *data, obs_source_t *source) {
-			PortContext *c = static_cast<PortContext *>(data);
-			obs_data_t *settings = obs_source_get_settings(source);
-			if (settings) {
-				int p = (int)obs_data_get_int(settings, "listen_port");
-				if (p == c->searchPort) {
-					const char *n = obs_source_get_name(source);
-					if (n) c->name = QString::fromUtf8(n);
-				}
-				obs_data_release(settings);
-			}
-			return c->name.isEmpty();
-		}, &ctx);
-		activePrimarySource = ctx.name;
-		obs_log(LOG_INFO, "[PyleIRL AutoSwitch] Locked onto primary receiver '%s' on port %d",
-			activePrimarySource.toUtf8().constData(), activePrimaryPort);
+		obs_log(LOG_INFO, "[PyleIRL AutoSwitch] Locked onto receiver '%s' (%s)",
+			activePrimarySource.toUtf8().constData(), activePrimaryKey.toUtf8().constData());
 	}
 
-	if (enabled && activePrimaryPort > 0 && !failoverScene.isEmpty()) {
+	if (enabled && !activePrimaryKey.isEmpty() && !failoverScene.isEmpty()) {
 		obs_source_t *currentScene = obs_frontend_get_current_scene();
 		QString currentSceneName;
 		if (currentScene) {
@@ -2154,38 +2227,156 @@ void SrtlaAutoSwitcher::checkBitrate()
 		}
 
 		if (noFailoverScenes.contains(currentSceneName)) {
-			// Current scene is marked as No Failover: auto scene switching is disabled
 			isCurrentlyFailover = false;
+			isCurrentlyOnBackupScene = false;
 			matchDurationCounter = 0;
 			recoveryDurationCounter = 0;
 			originalSceneName = "";
-		} else {
-			bool mediaIsPlaying = srtla_is_media_playing(activePrimaryPort) || rist_is_media_playing(activePrimaryPort);
-			double primaryKbps = portTotalKbps.value(activePrimaryPort, 0.0);
-			if (primaryKbps < 1.0) {
-				networkDeadDurationMs[activePrimaryPort] += 1000;
-			} else {
-				networkDeadDurationMs[activePrimaryPort] = 0;
-			}
-			bool networkStopped = (networkDeadDurationMs[activePrimaryPort] >= 2000) || !is_listening;
-			bool streamHealthy = mediaIsPlaying && !networkStopped;
+		} else if (!configuredPrimaryKey.isEmpty()) {
+			// Deterministic Primary -> Backup -> Failover state machine
+			bool primaryHealthy = isReceiverHealthy(configuredPrimaryKey);
+			bool backupHealthy = (!configuredBackupKey.isEmpty() && configuredBackupKey != configuredPrimaryKey)
+						     ? isReceiverHealthy(configuredBackupKey)
+						     : false;
 
-			if (!streamHealthy) {
-				// Connection stopped or media buffer is starved, frozen, or heavily corrupt
-				recoveryDurationCounter = 0; // Reset recovery timer immediately!
+			if (primaryHealthy) {
+				matchDurationCounter = 0;
+				if (isCurrentlyFailover || isCurrentlyOnBackupScene) {
+					recoveryDurationCounter++;
+					if (recoveryDurationCounter >= returnDelay) {
+						activePrimaryKey = configuredPrimaryKey;
+						activePrimaryPort = receivers[configuredPrimaryKey].port;
+						activePrimarySource = receivers[configuredPrimaryKey].name;
+
+						if (!originalSceneName.isEmpty()) {
+							QString targetToRestore = originalSceneName;
+							originalSceneName = "";
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(targetToRestore.toUtf8().constData());
+							if (targetSceneSrc) {
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] Primary '%s' (%s) recovered for %ds — restoring scene '%s'",
+									activePrimarySource.toUtf8().constData(),
+									activePrimaryKey.toUtf8().constData(),
+									recoveryDurationCounter,
+									targetToRestore.toUtf8().constData());
+								obs_frontend_set_current_scene(targetSceneSrc);
+								obs_source_release(targetSceneSrc);
+							}
+						}
+						isCurrentlyFailover = false;
+						isCurrentlyOnBackupScene = false;
+						recoveryDurationCounter = 0;
+					}
+				} else {
+					recoveryDurationCounter = 0;
+				}
+			} else if (backupHealthy) {
+				// Primary is down, but Backup is healthy!
+				if (isCurrentlyFailover) {
+					// Recover from Waiting scene onto Backup scene after returnDelay
+					recoveryDurationCounter++;
+					if (recoveryDurationCounter >= returnDelay) {
+						activePrimaryKey = configuredBackupKey;
+						activePrimaryPort = receivers[configuredBackupKey].port;
+						activePrimarySource = receivers[configuredBackupKey].name;
+						QString targetScene = !backupScene.isEmpty() ? backupScene : originalSceneName;
+						if (!targetScene.isEmpty() && currentSceneName != targetScene) {
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(targetScene.toUtf8().constData());
+							if (targetSceneSrc) {
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] Backup '%s' (%s) healthy for %ds — switching to '%s'",
+									activePrimarySource.toUtf8().constData(),
+									activePrimaryKey.toUtf8().constData(),
+									recoveryDurationCounter,
+									targetScene.toUtf8().constData());
+								obs_frontend_set_current_scene(targetSceneSrc);
+								obs_source_release(targetSceneSrc);
+							}
+						}
+						isCurrentlyFailover = false;
+						isCurrentlyOnBackupScene = true;
+						recoveryDurationCounter = 0;
+					}
+				} else if (!isCurrentlyOnBackupScene) {
+					recoveryDurationCounter = 0;
+					matchDurationCounter++;
+					if (matchDurationCounter >= delay) {
+						activePrimaryKey = configuredBackupKey;
+						activePrimaryPort = receivers[configuredBackupKey].port;
+						activePrimarySource = receivers[configuredBackupKey].name;
+						if (originalSceneName.isEmpty() && currentSceneName != failoverScene &&
+						    currentSceneName != backupScene) {
+							originalSceneName = currentSceneName;
+						}
+						if (!backupScene.isEmpty() && currentSceneName != backupScene) {
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(backupScene.toUtf8().constData());
+							if (targetSceneSrc) {
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] Primary down for %ds — failing over to backup '%s' (%s) on scene '%s'",
+									matchDurationCounter,
+									activePrimarySource.toUtf8().constData(),
+									activePrimaryKey.toUtf8().constData(),
+									backupScene.toUtf8().constData());
+								obs_frontend_set_current_scene(targetSceneSrc);
+								obs_source_release(targetSceneSrc);
+							}
+						}
+						isCurrentlyOnBackupScene = true;
+						matchDurationCounter = 0;
+					}
+				} else {
+					matchDurationCounter = 0;
+				}
+			} else {
+				// Both Primary and Backup are unhealthy -> switch to Failover (Waiting) scene
+				recoveryDurationCounter = 0;
 				if (!isCurrentlyFailover) {
 					matchDurationCounter++;
 					if (matchDurationCounter >= delay) {
-						// Delay met (e.g. 4 seconds), switch to failover
 						if (currentSceneName != failoverScene) {
-							// Save this scene so we can restore it later
+							if (originalSceneName.isEmpty() && currentSceneName != backupScene) {
+								originalSceneName = currentSceneName;
+							}
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(failoverScene.toUtf8().constData());
+							if (targetSceneSrc) {
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] All configured receivers down for %ds — switching to failover scene '%s'",
+									matchDurationCounter,
+									failoverScene.toUtf8().constData());
+								obs_frontend_set_current_scene(targetSceneSrc);
+								obs_source_release(targetSceneSrc);
+							}
+						}
+						isCurrentlyFailover = true;
+						isCurrentlyOnBackupScene = false;
+						matchDurationCounter = 0;
+					}
+				}
+			}
+		} else {
+			// Auto-tracked primary receiver mode (protocol + port scoped)
+			bool streamHealthy = isReceiverHealthy(activePrimaryKey);
+
+			if (!streamHealthy) {
+				recoveryDurationCounter = 0;
+				if (!isCurrentlyFailover) {
+					matchDurationCounter++;
+					if (matchDurationCounter >= delay) {
+						if (currentSceneName != failoverScene) {
 							if (originalSceneName.isEmpty()) {
 								originalSceneName = currentSceneName;
 							}
-							obs_source_t *targetSceneSrc = obs_get_source_by_name(failoverScene.toUtf8().constData());
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(failoverScene.toUtf8().constData());
 							if (targetSceneSrc) {
-								obs_log(LOG_INFO, "[PyleIRL AutoSwitch] Connection stopped on port %d for %ds — switching from '%s' to failover scene '%s'",
-									activePrimaryPort, matchDurationCounter,
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] Connection stopped on %s for %ds — switching from '%s' to failover scene '%s'",
+									activePrimaryKey.toUtf8().constData(),
+									matchDurationCounter,
 									currentSceneName.toUtf8().constData(),
 									failoverScene.toUtf8().constData());
 								obs_frontend_set_current_scene(targetSceneSrc);
@@ -2196,19 +2387,20 @@ void SrtlaAutoSwitcher::checkBitrate()
 					}
 				}
 			} else {
-				// Media buffer is delivering healthy frames and network is active
-				matchDurationCounter = 0; // Reset failover counter
+				matchDurationCounter = 0;
 				if (isCurrentlyFailover) {
-					// Require continuous good stream for returnDelay (default 5s) before returning to Live!
 					recoveryDurationCounter++;
 					if (recoveryDurationCounter >= returnDelay) {
 						if (!originalSceneName.isEmpty()) {
 							QString targetToRestore = originalSceneName;
 							originalSceneName = "";
-							obs_source_t *targetSceneSrc = obs_get_source_by_name(targetToRestore.toUtf8().constData());
+							obs_source_t *targetSceneSrc =
+								obs_get_source_by_name(targetToRestore.toUtf8().constData());
 							if (targetSceneSrc) {
-								obs_log(LOG_INFO, "[PyleIRL AutoSwitch] Stream recovered on port %d for %ds — restoring scene '%s'",
-									activePrimaryPort, recoveryDurationCounter,
+								obs_log(LOG_INFO,
+									"[PyleIRL AutoSwitch] Stream recovered on %s for %ds — restoring scene '%s'",
+									activePrimaryKey.toUtf8().constData(),
+									recoveryDurationCounter,
 									targetToRestore.toUtf8().constData());
 								obs_frontend_set_current_scene(targetSceneSrc);
 								obs_source_release(targetSceneSrc);
@@ -2225,12 +2417,12 @@ void SrtlaAutoSwitcher::checkBitrate()
 	}
 
 	if (visEnabled && !visibilityRules.isEmpty()) {
-		// Evaluate visibility rules
+		// Evaluate visibility rules using protocol-scoped monotonic receiver kbps
 		QSet<int> matchedVisRules;
 		for (int i = 0; i < visibilityRules.size(); i++) {
 			const SourceVisibilityRule &r = visibilityRules[i];
-			int rPort = getListenPortForSource(r.trackerSource);
-			double kbps = portTotalKbps.value(rPort, 0.0);
+			QString rKey = getReceiverKeyForSource(r.trackerSource);
+			double kbps = (!rKey.isEmpty() && receivers.contains(rKey)) ? receivers[rKey].kbps : 0.0;
 
 			if (kbps >= r.minKbps && (r.maxKbps == 0 || kbps <= r.maxKbps)) {
 				matchedVisRules.insert(i);

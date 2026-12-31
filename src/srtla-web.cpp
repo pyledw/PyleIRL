@@ -26,6 +26,7 @@ void srtla_get_all_receivers_json(char *out_buffer, int max_len);
 void srtla_force_start_by_name(const char *name);
 void srtla_force_stop_by_name(const char *name);
 void srtla_force_restart_by_name(const char *name);
+void srtla_force_reload_by_name(const char *name);
 void srtla_force_restart_all();
 
 void rist_get_connection_stats(bool *is_listening, int *active_groups, int *active_connections);
@@ -34,6 +35,7 @@ void rist_get_all_receivers_json(char *out_buffer, int max_len);
 void rist_force_start_by_name(const char *name);
 void rist_force_stop_by_name(const char *name);
 void rist_force_restart_by_name(const char *name);
+void rist_force_reload_by_name(const char *name);
 }
 
 static httplib::Server *svr = nullptr;
@@ -682,6 +684,10 @@ static void handle_api_stats(const httplib::Request &req, httplib::Response &res
 	if (pPort > 0) {
 		root["primary_tracker_port"] = pPort;
 	}
+	QString pKey = SrtlaAutoSwitcher::instance().getActivePrimaryKey();
+	if (!pKey.isEmpty()) {
+		root["primary_tracker_key"] = pKey;
+	}
 	
 	QJsonDocument mergedDoc(root);
 	QString outJson = mergedDoc.toJson(QJsonDocument::Compact);
@@ -708,6 +714,9 @@ static void handle_api_receiver_action(const httplib::Request &req, httplib::Res
 		} else if (action == "restart") {
 			srtla_force_restart_by_name(nameBA.constData());
 			rist_force_restart_by_name(nameBA.constData());
+		} else if (action == "reload" || action == "resync") {
+			srtla_force_reload_by_name(nameBA.constData());
+			rist_force_reload_by_name(nameBA.constData());
 		}
 
 		res.set_content("{\"status\":\"ok\"}", "application/json");

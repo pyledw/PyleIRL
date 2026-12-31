@@ -57,6 +57,7 @@ target_sources(
   ${CMAKE_PROJECT_NAME}
   PRIVATE
     src/plugin-main.c
+    src/media-relay.c
     src/srtla-source.c
     src/rist-source.c
     src/srtla-stats-filter.c

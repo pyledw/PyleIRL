@@ -91,14 +91,6 @@ static void remove_rist_context(int index) {
 }
 
 static int init_udp_relay(struct rist_rec_context *ctx, int local_port) {
-#ifdef _WIN32
-    WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-        blog(LOG_ERROR, "[RIST] WSAStartup failed");
-        return -1;
-    }
-#endif
-
     ctx->udp_socket = (int)socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (ctx->udp_socket < 0) {
         blog(LOG_ERROR, "[RIST] Failed to create UDP socket for relay");
@@ -117,7 +109,6 @@ static void close_udp_relay(struct rist_rec_context *ctx) {
     if (ctx->udp_socket >= 0) {
 #ifdef _WIN32
         closesocket(ctx->udp_socket);
-        WSACleanup();
 #else
         close(ctx->udp_socket);
 #endif
@@ -153,7 +144,8 @@ static int rist_stats_cb(void *arg, const struct rist_stats *stats_container) {
         rist_ctx_info_t *info = global_rist_contexts[ctx_index];
         if (info && stats_container->stats_json) {
             info->peer_count = stats_container->stats.receiver_flow.peer_count;
-            info->total_bytes += stats_container->stats.receiver_flow.received;
+            // Note: info->total_bytes is incremented strictly in rist_receiver_data_read2 loop
+            // to avoid double-counting received bytes.
             
             // Parse JSON to accumulate bytes per peer
             json_error_t err;

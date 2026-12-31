@@ -1,19 +1,11 @@
 /*
-Plugin Name
-Copyright (C) <Year> <Developer> <Email Address>
+PyleIRL OBS Plugin
+Copyright (C) David W Pyle
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation; either version 2 of the License, or
 (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License along
-with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include <obs-module.h>
@@ -21,8 +13,12 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-frontend-api.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
+static bool wsa_initialized = false;
 #endif
+
+#include "media-relay.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -48,10 +44,6 @@ extern void setup_srtla_menu();
 extern void srtla_force_stop_all(void);
 extern void rist_force_stop_all(void);
 extern void pyleirl_shutdown(void);
-extern void srtla_init_log_handler(void);
-extern void srtla_free_log_handler(void);
-extern void rist_init_log_handler(void);
-extern void rist_free_log_handler(void);
 
 char *srtla_get_frpc_path(void)
 {
@@ -68,6 +60,7 @@ static void frontend_event_cb(enum obs_frontend_event event, void *private_data)
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
 		setup_srtla_menu();
 	} else if (event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN || event == OBS_FRONTEND_EVENT_EXIT) {
+		pyleirl_stop_recovery_worker();
 		pyleirl_shutdown();
 		srtla_force_stop_all();
 		rist_force_stop_all();
@@ -90,25 +83,42 @@ static void register_source_compat(struct obs_source_info *info)
 
 bool obs_module_load(void)
 {
+#ifdef _WIN32
+	WSADATA wsa_data;
+	if (WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0) {
+		wsa_initialized = true;
+	} else {
+		obs_log(LOG_ERROR, "WSAStartup failed in obs_module_load");
+	}
+#endif
+
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s)", PLUGIN_VERSION);
-	srtla_init_log_handler();
-	rist_init_log_handler();
+	pyleirl_init_log_handler();
 	register_source_compat(&srtla_source_info);
 	register_source_compat(&rist_source_info);
 	register_source_compat(&srtla_stats_filter_info);
 	obs_frontend_add_dock_by_id("srtla_status_dock", "Bonding Status", create_srtla_dock());
 	obs_frontend_add_dock_by_id("srtla_multistream_dock", "Multistream Status", create_srtla_multistream_dock());
 	obs_frontend_add_event_callback(frontend_event_cb, NULL);
+	pyleirl_start_recovery_worker();
 	return true;
 }
 
 void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(frontend_event_cb, NULL);
+	pyleirl_stop_recovery_worker();
 	pyleirl_shutdown();
 	srtla_force_stop_all();
 	rist_force_stop_all();
-	rist_free_log_handler();
-	srtla_free_log_handler();
+	pyleirl_free_log_handler();
+
+#ifdef _WIN32
+	if (wsa_initialized) {
+		WSACleanup();
+		wsa_initialized = false;
+	}
+#endif
+
 	obs_log(LOG_INFO, "plugin unloaded");
 }

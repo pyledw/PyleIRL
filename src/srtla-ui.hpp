@@ -7,6 +7,7 @@
 #include <QMap>
 #include <QSplitter>
 #include <QSettings>
+#include <QElapsedTimer>
 
 #include <obs-frontend-api.h>
 
@@ -108,6 +109,9 @@ private slots:
 
 private:
 	QComboBox *enableAutoSwitch;
+	QComboBox *primaryReceiverBox;
+	QComboBox *backupReceiverBox;
+	QComboBox *backupSceneBox;
 	QSpinBox *switchDelay;
 	QSpinBox *returnDelay;
 	QComboBox *failoverSceneBox;
@@ -122,6 +126,7 @@ private:
 	QTableWidget *volumeRulesTable;
 
 	QStringList availableScenes;
+	QStringList availableReceivers;
 	QStringList availableSources;
 	QStringList availableAudioSources;
 	void addVisibilityRuleRow(int minKbps, int maxKbps, const QString &trackerSource, const QString &sourceName);
@@ -144,6 +149,7 @@ public:
 	QJsonObject getAudioLevels();
 
 	int getActivePrimaryPort() const { return activePrimaryPort; }
+	QString getActivePrimaryKey() const { return activePrimaryKey; }
 	QString getActivePrimarySource() const { return activePrimarySource; }
 
 private slots:
@@ -154,20 +160,27 @@ private:
 	~SrtlaAutoSwitcher();
 
 	QTimer *timer;
+	QElapsedTimer bitrateClock;
 	QMap<QString, uint64_t> previousBytes;
+	QMap<QString, uint64_t> receiverPrevTotalBytes;
 	QMap<QString, double> smoothedKbps;
-	QMap<int, int> networkDeadDurationMs;
+	QMap<QString, int> networkDeadDurationMs;
 
 	QString primaryScene;
+	QString preferredPrimaryReceiver;
+	QString preferredBackupReceiver;
+	QString backupScene;
 	QString failoverScene;
 	QVector<SourceVisibilityRule> visibilityRules;
 	QVector<VolumeVisibilityRule> volumeRules;
 
 	int activePrimaryPort;
+	QString activePrimaryKey;
 	QString activePrimarySource;
 
 	QSet<QString> noFailoverScenes;
 	bool isCurrentlyFailover;
+	bool isCurrentlyOnBackupScene = false;
 	int matchDurationCounter;
 	int recoveryDurationCounter;
 	int returnDelay;
