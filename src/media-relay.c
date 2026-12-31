@@ -2,6 +2,7 @@
 
 #include <plugin-support.h>
 #include <util/bmem.h>
+#include <util/dstr.h>
 #include <util/platform.h>
 #include <media-io/audio-io.h>
 
@@ -638,6 +639,8 @@ void media_relay_stop_media(struct media_relay *relay)
 	relay->stopped = true;
 	relay->pending_async_reload = false;
 
+	pthread_mutex_lock(&relay->op_mutex);
+
 	obs_source_t *old_media = NULL;
 	bool was_showing = false;
 	pthread_mutex_lock(&relay->media_mutex);
@@ -663,12 +666,20 @@ void media_relay_stop_media(struct media_relay *relay)
 	relay->current_audio_db = -100.0f;
 	relay->last_recovery_time = 0;
 	relay->recovery_attempts = 0;
+
+	pthread_mutex_unlock(&relay->op_mutex);
 }
 
 void media_relay_reload_sync(struct media_relay *relay)
 {
 	if (!relay || relay->destroying)
 		return;
+
+	pthread_mutex_lock(&relay->op_mutex);
+	if (relay->destroying || relay->stopped) {
+		pthread_mutex_unlock(&relay->op_mutex);
+		return;
+	}
 
 	obs_log(LOG_INFO, "[%s] Reloading internal media player for listen port %d (local %d)...", relay->proto_label,
 		relay->listen_port, relay->local_port);
@@ -687,17 +698,22 @@ void media_relay_reload_sync(struct media_relay *relay)
 		os_sleep_ms(250);
 	}
 
-	if (relay->destroying || relay->stopped)
+	if (relay->destroying || relay->stopped) {
+		pthread_mutex_unlock(&relay->op_mutex);
 		return;
+	}
 
 	obs_source_t *new_media = media_relay_create_internal_source(relay);
-	if (!new_media)
+	if (!new_media) {
+		pthread_mutex_unlock(&relay->op_mutex);
 		return;
+	}
 
 	pthread_mutex_lock(&relay->media_mutex);
 	if (relay->destroying || relay->stopped) {
 		pthread_mutex_unlock(&relay->media_mutex);
 		media_relay_destroy_internal_source(relay, new_media, false);
+		pthread_mutex_unlock(&relay->op_mutex);
 		return;
 	}
 	if (relay->is_showing) {
@@ -705,6 +721,7 @@ void media_relay_reload_sync(struct media_relay *relay)
 	}
 	relay->media_source = new_media;
 	pthread_mutex_unlock(&relay->media_mutex);
+	pthread_mutex_unlock(&relay->op_mutex);
 }
 
 void media_relay_request_async_reload(struct media_relay *relay)
@@ -732,6 +749,7 @@ void media_relay_init(struct media_relay *relay, obs_source_t *owner_source, enu
 	relay->adaptive_sync = true;
 	relay->current_audio_db = -100.0f;
 	relay->diag_min_gap = (uint64_t)-1;
+	pthread_mutex_init(&relay->op_mutex, NULL);
 	pthread_mutex_init(&relay->media_mutex, NULL);
 
 	pthread_mutex_lock(&registry_mutex);
@@ -760,6 +778,7 @@ void media_relay_cleanup(struct media_relay *relay)
 
 	media_relay_stop_media(relay);
 	pthread_mutex_destroy(&relay->media_mutex);
+	pthread_mutex_destroy(&relay->op_mutex);
 
 	bfree(relay->playback_engine);
 	relay->playback_engine = NULL;
@@ -812,13 +831,23 @@ void media_relay_video_tick(struct media_relay *relay)
 
 	uint64_t now = os_gettime_ns();
 
-	if (relay->listen_port > 0 && relay->thread_running && !relay->stopped && relay->ops.get_total_bytes) {
-		uint64_t current_bytes = relay->ops.get_total_bytes(relay->listen_port);
-		if (current_bytes != relay->last_network_bytes) {
-			if (current_bytes > relay->last_network_bytes) {
-				relay->last_network_time = now;
+	if (relay->listen_port > 0 && relay->thread_running && !relay->stopped) {
+		if (relay->ops.get_peer_count) {
+			if (relay->ops.get_peer_count(relay->listen_port) > 0) {
+				if (relay->connected_since == 0)
+					relay->connected_since = now;
+			} else {
+				relay->connected_since = 0;
 			}
-			relay->last_network_bytes = current_bytes;
+		}
+		if (relay->ops.get_total_bytes) {
+			uint64_t current_bytes = relay->ops.get_total_bytes(relay->listen_port);
+			if (current_bytes != relay->last_network_bytes) {
+				if (current_bytes > relay->last_network_bytes) {
+					relay->last_network_time = now;
+				}
+				relay->last_network_bytes = current_bytes;
+			}
 		}
 	}
 
@@ -1150,34 +1179,31 @@ void media_relay_get_receivers_json(enum media_relay_protocol proto, char *out_b
 	if (!out_buffer || max_len <= 0)
 		return;
 
-	int offset = 0;
-	offset += snprintf(out_buffer + offset, max_len - offset, "[");
+	struct dstr json = {0};
+	dstr_init_copy(&json, "[");
 	bool first = true;
 
 	pthread_mutex_lock(&registry_mutex);
 	for (struct media_relay *s = global_relays_head; s; s = s->next_global) {
 		if (s->proto != proto)
 			continue;
-		if (!first && offset < max_len)
-			offset += snprintf(out_buffer + offset, max_len - offset, ",");
+		if (!first)
+			dstr_cat(&json, ",");
 		first = false;
 
 		const char *name = obs_source_get_name(s->owner_source);
-		if (offset < max_len) {
-			offset += snprintf(
-				out_buffer + offset, max_len - offset,
-				"{\"name\":\"%s\",\"listen_port\":%d,\"local_port\":%d,\"running\":%s,\"protocol\":\"%s\",\"audio_drift_ms\":%lld,\"audio_db\":%.1f,\"auto_reset_count\":%d,\"audio_starved\":%s}",
-				name ? name : "Unknown", s->listen_port, s->local_port,
-				s->thread_running ? "true" : "false", s->proto_json_id,
-				(long long)(s->current_audio_drift / 1000000LL), s->current_audio_db,
-				s->auto_reset_count, media_relay_is_starved_instance(s) ? "true" : "false");
-		}
+		dstr_catf(
+			&json,
+			"{\"name\":\"%s\",\"listen_port\":%d,\"local_port\":%d,\"running\":%s,\"protocol\":\"%s\",\"audio_drift_ms\":%lld,\"audio_db\":%.1f,\"auto_reset_count\":%d,\"audio_starved\":%s}",
+			name ? name : "Unknown", s->listen_port, s->local_port, s->thread_running ? "true" : "false",
+			s->proto_json_id, (long long)(s->current_audio_drift / 1000000LL), s->current_audio_db,
+			s->auto_reset_count, media_relay_is_starved_instance(s) ? "true" : "false");
 	}
 	pthread_mutex_unlock(&registry_mutex);
 
-	if (offset < max_len) {
-		snprintf(out_buffer + offset, max_len - offset, "]");
-	}
+	dstr_cat(&json, "]");
+	snprintf(out_buffer, (size_t)max_len, "%s", json.array ? json.array : "[]");
+	dstr_free(&json);
 }
 
 void media_relay_populate_receivers_list(obs_property_t *p)

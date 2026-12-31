@@ -134,8 +134,12 @@ bool MultistreamTarget::setupEncoders()
 		return false;
 
 	obs_output_t *main_output = obs_frontend_get_streaming_output();
-	if (!main_output)
+	if (!main_output) {
+		blog(LOG_WARNING,
+		     "[PyleIRL Multistream] Cannot start target '%s': OBS main streaming output is not initialized yet.",
+		     config.name.toUtf8().constData());
 		return false;
+	}
 
 	if (config.isVertical && !config.targetScene.trimmed().isEmpty()) {
 		obs_source_t *target_scene = obs_get_source_by_name(config.targetScene.toUtf8().constData());
@@ -151,7 +155,8 @@ bool MultistreamTarget::setupEncoders()
 				uint32_t target_w = (height * 9) / 16;
 				float offset_x = (float)(width - target_w) / 2.0f;
 
-				obs_scene_t *crop_scene = obs_scene_create_private("multistream_crop_scene");
+				QString cropSceneName = "multistream_crop_scene_" + config.id;
+				obs_scene_t *crop_scene = obs_scene_create_private(cropSceneName.toUtf8().constData());
 				obs_sceneitem_t *item = obs_scene_add(crop_scene, target_scene);
 				
 				// Force Top-Left alignment so positioning is absolute
@@ -190,7 +195,8 @@ bool MultistreamTarget::setupEncoders()
 					obs_data_t *main_settings = obs_encoder_get_settings(main_vid);
 					const char *enc_id = obs_encoder_get_id(main_vid);
 					
-					custom_video_enc = obs_video_encoder_create(enc_id, "multistream_vert_enc", main_settings, nullptr);
+					QString encName = "multistream_vert_enc_" + config.id;
+					custom_video_enc = obs_video_encoder_create(enc_id, encName.toUtf8().constData(), main_settings, nullptr);
 					obs_data_release(main_settings);
 
 					if (custom_video_enc) {

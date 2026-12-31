@@ -75,13 +75,34 @@ static void srtla_stats_filter_update(void *data, obs_data_t *settings)
 
 static obs_properties_t *srtla_stats_filter_get_properties(void *data)
 {
-	(void)data;
+	struct srtla_stats_filter *filter = data;
 	obs_properties_t *props = obs_properties_create();
 	obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
 
 	obs_property_t *p =
 		obs_properties_add_list(props, "listen_port", "Receiver", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	srtla_populate_receivers_list(p);
+
+	/* Migrate legacy plain-number port setting so dropdown pre-selects cleanly */
+	if (filter && !filter->proto_explicit && filter->listen_port > 0 && filter->context) {
+		obs_data_t *settings = obs_source_get_settings(filter->context);
+		if (settings) {
+			char srtla_key[64];
+			char rist_key[64];
+			snprintf(srtla_key, sizeof(srtla_key), "srtla:%d", filter->listen_port);
+			snprintf(rist_key, sizeof(rist_key), "rist:%d", filter->listen_port);
+			size_t count = obs_property_list_item_count(p);
+			for (size_t i = 0; i < count; i++) {
+				const char *val = obs_property_list_item_string(p, i);
+				if (val && (strcmp(val, srtla_key) == 0 || strcmp(val, rist_key) == 0)) {
+					obs_data_set_string(settings, "listen_port", val);
+					parse_receiver_key(filter, settings);
+					break;
+				}
+			}
+			obs_data_release(settings);
+		}
+	}
 
 	return props;
 }

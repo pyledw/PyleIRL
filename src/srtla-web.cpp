@@ -18,8 +18,11 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QStandardPaths>
+#include <QUuid>
+#include <functional>
 extern "C" {
 void srtla_proxy_settings_changed();
+void srtla_proxy_shutdown();
 void srtla_get_connection_stats(bool *is_listening, int *active_groups, int *active_connections);
 void srtla_get_connection_details(int *listen_port, int *failed_conns, char *out_buffer, int max_len);
 void srtla_get_all_receivers_json(char *out_buffer, int max_len);
@@ -42,14 +45,49 @@ static httplib::Server *svr = nullptr;
 static std::thread *server_thread = nullptr;
 static std::atomic<bool> is_running(false);
 
+static QString get_session_salt()
+{
+	static QString salt = QUuid::createUuid().toString(QUuid::WithoutBraces);
+	return salt;
+}
+
+static QString compute_session_token(const QString &pwd)
+{
+	QByteArray raw = ("pyleirl_auth_v1:" + get_session_salt() + ":" + pwd).toUtf8();
+	return QString::fromLatin1(QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex());
+}
+
+static void run_on_main_thread(const std::function<void()> &fn)
+{
+	if (!qApp || QThread::currentThread() == qApp->thread()) {
+		fn();
+	} else {
+		QMetaObject::invokeMethod(qApp, fn, Qt::BlockingQueuedConnection);
+	}
+}
+
+static bool is_loopback_request(const httplib::Request &req)
+{
+	return (req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
+		req.remote_addr == "::ffff:127.0.0.1" || req.remote_addr == "localhost");
+}
+
 static bool check_auth(const httplib::Request &req, httplib::Response &res)
 {
-	config_t *global_config = obs_frontend_get_profile_config();
-	if (!global_config)
+	QString expectedPwd;
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		if (global_config) {
+			const char *pwd = config_get_string(global_config, "SRTLA", "WebAccessPassword");
+			if (pwd)
+				expectedPwd = QString::fromUtf8(pwd);
+		}
+	});
+
+	if (expectedPwd.isEmpty())
 		return true;
-	const char *pwd = config_get_string(global_config, "SRTLA", "WebAccessPassword");
-	if (!pwd || strlen(pwd) == 0)
-		return true;
+
+	QString expectedToken = compute_session_token(expectedPwd);
 
 	if (req.has_header("Cookie")) {
 		std::string cookie_str = req.get_header_value("Cookie");
@@ -59,7 +97,7 @@ static bool check_auth(const httplib::Request &req, httplib::Response &res)
 			QString trimmed = cookie.trimmed();
 			if (trimmed.startsWith("auth_token=")) {
 				QString token = trimmed.mid(11);
-				if (token == QString(pwd))
+				if (token == expectedToken)
 					return true;
 			}
 		}
@@ -69,13 +107,28 @@ static bool check_auth(const httplib::Request &req, httplib::Response &res)
 	return false;
 }
 
+static bool check_auth_or_local(const httplib::Request &req, httplib::Response &res)
+{
+	if (is_loopback_request(req))
+		return true;
+	return check_auth(req, res);
+}
+
 #define REQUIRE_AUTH(req, res) if (!check_auth(req, res)) return;
+#define REQUIRE_AUTH_OR_LOCAL(req, res) if (!check_auth_or_local(req, res)) return;
 
 static void handle_api_auth(const httplib::Request &req, httplib::Response &res)
 {
-	config_t *global_config = obs_frontend_get_profile_config();
-	const char *pwd = global_config ? config_get_string(global_config, "SRTLA", "WebAccessPassword") : nullptr;
-	if (!pwd || strlen(pwd) == 0) {
+	QString expectedPwd;
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		const char *pwd = global_config ? config_get_string(global_config, "SRTLA", "WebAccessPassword")
+						: nullptr;
+		if (pwd)
+			expectedPwd = QString::fromUtf8(pwd);
+	});
+
+	if (expectedPwd.isEmpty()) {
 		res.set_content("{\"status\":\"ok\"}", "application/json");
 		return;
 	}
@@ -83,9 +136,10 @@ static void handle_api_auth(const httplib::Request &req, httplib::Response &res)
 	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
 	if (doc.isObject()) {
 		QString attempt = doc.object()["password"].toString();
-		if (attempt == QString(pwd)) {
-			std::string cookie =
-				"auth_token=" + attempt.toStdString() + "; Path=/; Max-Age=31536000; SameSite=Strict";
+		if (attempt == expectedPwd) {
+			QString token = compute_session_token(expectedPwd);
+			std::string cookie = "auth_token=" + token.toStdString() +
+					     "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
 			res.set_header("Set-Cookie", cookie.c_str());
 			res.set_content("{\"status\":\"ok\"}", "application/json");
 			return;
@@ -97,7 +151,7 @@ static void handle_api_auth(const httplib::Request &req, httplib::Response &res)
 
 static void handle_api_logout(const httplib::Request &, httplib::Response &res)
 {
-	std::string cookie = "auth_token=; Path=/; Max-Age=0; SameSite=Strict";
+	std::string cookie = "auth_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict";
 	res.set_header("Set-Cookie", cookie.c_str());
 	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
@@ -105,23 +159,27 @@ static void handle_api_logout(const httplib::Request &, httplib::Response &res)
 static void handle_api_settings_get(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	config_t *global_config = obs_frontend_get_profile_config();
 	QJsonObject obj;
-	if (global_config) {
-		obj["proxy_enabled"] = config_get_bool(global_config, "SRTLA_Proxy", "Enabled");
-		obj["autoswitch_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "Enabled");
-		obj["vis_autoswitch_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "VisEnabled");
-		const char *pwd = config_get_string(global_config, "SRTLA", "WSPassword");
-		obj["ws_password"] = pwd ? QString(pwd) : "";
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		if (global_config) {
+			obj["proxy_enabled"] = config_get_bool(global_config, "SRTLA_Proxy", "Enabled");
+			obj["autoswitch_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "Enabled");
+			obj["vis_autoswitch_enabled"] =
+				config_get_bool(global_config, "SRTLA_AutoSwitch", "VisEnabled");
 
-		const char *wpwd = config_get_string(global_config, "SRTLA", "WebAccessPassword");
-		obj["web_access_password"] = wpwd ? QString(wpwd) : "";
+			const char *pwd = config_get_string(global_config, "SRTLA", "WSPassword");
+			obj["ws_password_set"] = (pwd && *pwd);
 
-		const char *wsurl = config_get_string(global_config, "SRTLA", "WSUrl");
-		obj["ws_url_override"] = wsurl ? QString(wsurl) : "";
+			const char *wpwd = config_get_string(global_config, "SRTLA", "WebAccessPassword");
+			obj["web_access_password_set"] = (wpwd && *wpwd);
 
-		obj["sync_with_obs_live"] = MultistreamManager::instance().getSyncWithObs();
-	}
+			const char *wsurl = config_get_string(global_config, "SRTLA", "WSUrl");
+			obj["ws_url_override"] = wsurl ? QString(wsurl) : "";
+
+			obj["sync_with_obs_live"] = MultistreamManager::instance().getSyncWithObs();
+		}
+	});
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -129,15 +187,19 @@ static void handle_api_settings_get(const httplib::Request &req, httplib::Respon
 static void handle_api_settings_post(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	config_t *global_config = obs_frontend_get_profile_config();
-	if (!global_config) {
-		res.status = 500;
+	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
+	if (!doc.isObject()) {
+		res.status = 400;
 		return;
 	}
 
-	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
-	if (doc.isObject()) {
-		QJsonObject obj = doc.object();
+	QJsonObject obj = doc.object();
+	bool ok = false;
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		if (!global_config)
+			return;
+
 		if (obj.contains("proxy_enabled"))
 			config_set_bool(global_config, "SRTLA_Proxy", "Enabled", obj["proxy_enabled"].toBool());
 		if (obj.contains("autoswitch_enabled"))
@@ -152,35 +214,39 @@ static void handle_api_settings_post(const httplib::Request &req, httplib::Respo
 		if (obj.contains("web_access_password"))
 			config_set_string(global_config, "SRTLA", "WebAccessPassword",
 					  obj["web_access_password"].toString().toUtf8().constData());
-
 		if (obj.contains("ws_url_override"))
 			config_set_string(global_config, "SRTLA", "WSUrl",
 					  obj["ws_url_override"].toString().toUtf8().constData());
-
 		if (obj.contains("sync_with_obs_live"))
 			MultistreamManager::instance().setSyncWithObs(obj["sync_with_obs_live"].toBool());
 
 		config_save_safe(global_config, "tmp", nullptr);
 		srtla_proxy_settings_changed();
+		SrtlaAutoSwitcher::instance().reloadRules();
+		ok = true;
+	});
 
-		res.status = 200;
-		res.set_content("{\"status\":\"ok\"}", "application/json");
-	} else {
-		res.status = 400;
+	if (!ok) {
+		res.status = 500;
+		return;
 	}
+	res.status = 200;
+	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
 static void handle_api_obs_ws_config(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	config_t *profile_config = obs_frontend_get_profile_config();
 	QJsonObject obj;
-	if (profile_config) {
-		obj["ws_enabled"] = config_get_bool(profile_config, "OBSWebSocket", "ServerEnabled");
-		const char *pwd = config_get_string(profile_config, "OBSWebSocket", "ServerPassword");
-		obj["ws_password"] = pwd ? QString(pwd) : "";
-		obj["ws_port"] = static_cast<int>(config_get_int(profile_config, "OBSWebSocket", "ServerPort"));
-	}
+	run_on_main_thread([&]() {
+		config_t *profile_config = obs_frontend_get_profile_config();
+		if (profile_config) {
+			obj["ws_enabled"] = config_get_bool(profile_config, "OBSWebSocket", "ServerEnabled");
+			const char *pwd = config_get_string(profile_config, "OBSWebSocket", "ServerPassword");
+			obj["ws_password_set"] = (pwd && *pwd);
+			obj["ws_port"] = static_cast<int>(config_get_int(profile_config, "OBSWebSocket", "ServerPort"));
+		}
+	});
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -473,20 +539,22 @@ static void handle_api_restart(const httplib::Request &req, httplib::Response &r
 static void handle_api_stream_key_get(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	obs_service_t *service = obs_frontend_get_streaming_service();
 	QJsonObject obj;
 	obj["key"] = "";
 	obj["server"] = "";
-	if (service) {
-		obs_data_t *settings = obs_service_get_settings(service);
-		const char *key = obs_data_get_string(settings, "key");
-		const char *server = obs_data_get_string(settings, "server");
-		if (key)
-			obj["key"] = QString(key);
-		if (server)
-			obj["server"] = QString(server);
-		obs_data_release(settings);
-	}
+	run_on_main_thread([&]() {
+		obs_service_t *service = obs_frontend_get_streaming_service();
+		if (service) {
+			obs_data_t *settings = obs_service_get_settings(service);
+			const char *key = obs_data_get_string(settings, "key");
+			const char *server = obs_data_get_string(settings, "server");
+			if (key)
+				obj["key"] = QString(key);
+			if (server)
+				obj["server"] = QString(server);
+			obs_data_release(settings);
+		}
+	});
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -498,14 +566,20 @@ static void handle_api_stream_key_post(const httplib::Request &req, httplib::Res
 	if (doc.isObject()) {
 		QString newKey = doc.object()["key"].toString();
 		QString newServer = doc.object()["server"].toString();
-		obs_service_t *service = obs_frontend_get_streaming_service();
-		if (service) {
-			obs_data_t *settings = obs_service_get_settings(service);
-			obs_data_set_string(settings, "key", newKey.toUtf8().constData());
-			obs_data_set_string(settings, "server", newServer.toUtf8().constData());
-			obs_service_update(service, settings);
-			obs_data_release(settings);
-			obs_frontend_save_streaming_service();
+		bool updated = false;
+		run_on_main_thread([&]() {
+			obs_service_t *service = obs_frontend_get_streaming_service();
+			if (service) {
+				obs_data_t *settings = obs_service_get_settings(service);
+				obs_data_set_string(settings, "key", newKey.toUtf8().constData());
+				obs_data_set_string(settings, "server", newServer.toUtf8().constData());
+				obs_service_update(service, settings);
+				obs_data_release(settings);
+				obs_frontend_save_streaming_service();
+				updated = true;
+			}
+		});
+		if (updated) {
 			res.set_content("{\"status\":\"ok\"}", "application/json");
 			return;
 		}
@@ -516,25 +590,43 @@ static void handle_api_stream_key_post(const httplib::Request &req, httplib::Res
 static void handle_api_autoswitch_get(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	config_t *global_config = obs_frontend_get_profile_config();
 	QJsonObject obj;
-	if (global_config) {
-		const char *rules = config_get_string(global_config, "SRTLA_AutoSwitch", "RulesJSON");
-		const char *failoverScene = config_get_string(global_config, "SRTLA_AutoSwitch", "FailoverScene");
-		const char *noFailover = config_get_string(global_config, "SRTLA_AutoSwitch", "NoFailoverScenes");
-		obj["failover_scene"] = failoverScene ? QString(failoverScene) : "";
-		const char *visRules = config_get_string(global_config, "SRTLA_AutoSwitch", "VisibilityRulesJSON");
-		const char *volRules = config_get_string(global_config, "SRTLA_AutoSwitch", "VolumeRulesJSON");
-		obj["rules"] = rules ? QString(rules) : "[]";
-		obj["no_failover_scenes"] = noFailover ? QString(noFailover) : "[]";
-		obj["visibility_rules"] = visRules ? QString(visRules) : "[]";
-		obj["volume_rules"] = volRules ? QString(volRules) : "[]";
-		obj["delay"] = static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "Delay"));
-		obj["return_delay"] = static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "ReturnDelay"));
-		obj["vis_delay"] = static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "VisDelay"));
-		obj["vol_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "VolEnabled");
-		obj["vol_delay"] = static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "VolDelay"));
-	}
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		if (global_config) {
+			const char *rules = config_get_string(global_config, "SRTLA_AutoSwitch", "RulesJSON");
+			const char *primaryRec =
+				config_get_string(global_config, "SRTLA_AutoSwitch", "PrimaryReceiver");
+			const char *backupRec = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupReceiver");
+			const char *backupScene = config_get_string(global_config, "SRTLA_AutoSwitch", "BackupScene");
+			const char *failoverScene =
+				config_get_string(global_config, "SRTLA_AutoSwitch", "FailoverScene");
+			const char *noFailover =
+				config_get_string(global_config, "SRTLA_AutoSwitch", "NoFailoverScenes");
+			const char *visRules =
+				config_get_string(global_config, "SRTLA_AutoSwitch", "VisibilityRulesJSON");
+			const char *volRules = config_get_string(global_config, "SRTLA_AutoSwitch", "VolumeRulesJSON");
+
+			obj["enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "Enabled");
+			obj["primary_receiver"] = primaryRec ? QString(primaryRec) : "";
+			obj["backup_receiver"] = backupRec ? QString(backupRec) : "";
+			obj["backup_scene"] = backupScene ? QString(backupScene) : "";
+			obj["failover_scene"] = failoverScene ? QString(failoverScene) : "";
+			obj["rules"] = rules ? QString(rules) : "[]";
+			obj["no_failover_scenes"] = noFailover ? QString(noFailover) : "[]";
+			obj["vis_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "VisEnabled");
+			obj["visibility_rules"] = visRules ? QString(visRules) : "[]";
+			obj["volume_rules"] = volRules ? QString(volRules) : "[]";
+			obj["delay"] = static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "Delay"));
+			obj["return_delay"] =
+				static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "ReturnDelay"));
+			obj["vis_delay"] =
+				static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "VisDelay"));
+			obj["vol_enabled"] = config_get_bool(global_config, "SRTLA_AutoSwitch", "VolEnabled");
+			obj["vol_delay"] =
+				static_cast<int>(config_get_int(global_config, "SRTLA_AutoSwitch", "VolDelay"));
+		}
+	});
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -542,7 +634,8 @@ static void handle_api_autoswitch_get(const httplib::Request &req, httplib::Resp
 static void handle_api_audio_levels(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	QJsonObject obj = SrtlaAutoSwitcher::instance().getAudioLevels();
+	QJsonObject obj;
+	run_on_main_thread([&]() { obj = SrtlaAutoSwitcher::instance().getAudioLevels(); });
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -550,40 +643,41 @@ static void handle_api_audio_levels(const httplib::Request &req, httplib::Respon
 static void handle_api_autoswitch_post(const httplib::Request &req, httplib::Response &res)
 {
 	REQUIRE_AUTH(req, res)
-	config_t *global_config = obs_frontend_get_profile_config();
-	if (!global_config) {
-		res.status = 500;
+	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
+	if (!doc.isObject()) {
+		res.status = 400;
 		return;
 	}
 
-	QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(req.body));
-	if (doc.isObject()) {
-		QJsonObject obj = doc.object();
+	QJsonObject obj = doc.object();
+	bool ok = false;
+	run_on_main_thread([&]() {
+		config_t *global_config = obs_frontend_get_profile_config();
+		if (!global_config)
+			return;
+
+		if (obj.contains("enabled"))
+			config_set_bool(global_config, "SRTLA_AutoSwitch", "Enabled", obj["enabled"].toBool());
+		if (obj.contains("primary_receiver"))
+			config_set_string(global_config, "SRTLA_AutoSwitch", "PrimaryReceiver",
+					  obj["primary_receiver"].toString().toUtf8().constData());
+		if (obj.contains("backup_receiver"))
+			config_set_string(global_config, "SRTLA_AutoSwitch", "BackupReceiver",
+					  obj["backup_receiver"].toString().toUtf8().constData());
+		if (obj.contains("backup_scene"))
+			config_set_string(global_config, "SRTLA_AutoSwitch", "BackupScene",
+					  obj["backup_scene"].toString().toUtf8().constData());
 		if (obj.contains("failover_scene"))
 			config_set_string(global_config, "SRTLA_AutoSwitch", "FailoverScene",
 					  obj["failover_scene"].toString().toUtf8().constData());
-		if (obj.contains("rules")) {
-			QString rulesStr = obj["rules"].toString();
-			config_set_string(global_config, "SRTLA_AutoSwitch", "RulesJSON",
-					  rulesStr.toUtf8().constData());
-			if (!obj.contains("failover_scene")) {
-				QJsonDocument rDoc = QJsonDocument::fromJson(rulesStr.toUtf8());
-				if (rDoc.isArray() && !rDoc.array().isEmpty()) {
-					QString sName = rDoc.array()[0].toObject()["sceneName"].toString();
-					if (!sName.isEmpty()) {
-						config_set_string(global_config, "SRTLA_AutoSwitch", "FailoverScene",
-								  sName.toUtf8().constData());
-					}
-				}
-			}
-		}
 		if (obj.contains("no_failover_scenes"))
 			config_set_string(global_config, "SRTLA_AutoSwitch", "NoFailoverScenes",
 					  obj["no_failover_scenes"].toString().toUtf8().constData());
+		if (obj.contains("vis_enabled"))
+			config_set_bool(global_config, "SRTLA_AutoSwitch", "VisEnabled", obj["vis_enabled"].toBool());
 		if (obj.contains("visibility_rules"))
 			config_set_string(global_config, "SRTLA_AutoSwitch", "VisibilityRulesJSON",
 					  obj["visibility_rules"].toString().toUtf8().constData());
-
 		if (obj.contains("volume_rules"))
 			config_set_string(global_config, "SRTLA_AutoSwitch", "VolumeRulesJSON",
 					  obj["volume_rules"].toString().toUtf8().constData());
@@ -598,19 +692,20 @@ static void handle_api_autoswitch_post(const httplib::Request &req, httplib::Res
 		if (obj.contains("vol_delay"))
 			config_set_int(global_config, "SRTLA_AutoSwitch", "VolDelay", obj["vol_delay"].toInt());
 		config_save_safe(global_config, "tmp", nullptr);
+		SrtlaAutoSwitcher::instance().reloadRules();
+		ok = true;
+	});
 
-		QMetaObject::invokeMethod(
-			qApp, []() { SrtlaAutoSwitcher::instance().reloadRules(); }, Qt::QueuedConnection);
-
-		res.set_content("{\"status\":\"ok\"}", "application/json");
+	if (!ok) {
+		res.status = 500;
 		return;
 	}
-	res.status = 400;
+	res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
 static void handle_api_receivers(const httplib::Request &req, httplib::Response &res)
 {
-	(void)req;
+	REQUIRE_AUTH_OR_LOCAL(req, res)
 	char buf[4096] = {0};
 	srtla_get_all_receivers_json(buf, sizeof(buf));
 	
@@ -645,7 +740,7 @@ static void handle_api_receivers(const httplib::Request &req, httplib::Response 
 
 static void handle_api_stats(const httplib::Request &req, httplib::Response &res)
 {
-	(void)req;
+	REQUIRE_AUTH_OR_LOCAL(req, res)
 	int listen_port = 0, failed = 0;
 	char buf[16384] = {0};
 	srtla_get_connection_details(&listen_port, &failed, buf, sizeof(buf));
@@ -703,21 +798,26 @@ static void handle_api_receiver_action(const httplib::Request &req, httplib::Res
 	if (doc.isObject()) {
 		QString action = doc.object()["action"].toString();
 		QString name = doc.object()["name"].toString();
-		QByteArray nameBA = name.toUtf8();
 
-		if (action == "start") {
-			srtla_force_start_by_name(nameBA.constData());
-			rist_force_start_by_name(nameBA.constData());
-		} else if (action == "stop") {
-			srtla_force_stop_by_name(nameBA.constData());
-			rist_force_stop_by_name(nameBA.constData());
-		} else if (action == "restart") {
-			srtla_force_restart_by_name(nameBA.constData());
-			rist_force_restart_by_name(nameBA.constData());
-		} else if (action == "reload" || action == "resync") {
-			srtla_force_reload_by_name(nameBA.constData());
-			rist_force_reload_by_name(nameBA.constData());
-		}
+		QMetaObject::invokeMethod(
+			qApp,
+			[action, name]() {
+				QByteArray nameBA = name.toUtf8();
+				if (action == "start") {
+					srtla_force_start_by_name(nameBA.constData());
+					rist_force_start_by_name(nameBA.constData());
+				} else if (action == "stop") {
+					srtla_force_stop_by_name(nameBA.constData());
+					rist_force_stop_by_name(nameBA.constData());
+				} else if (action == "restart") {
+					srtla_force_restart_by_name(nameBA.constData());
+					rist_force_restart_by_name(nameBA.constData());
+				} else if (action == "reload" || action == "resync") {
+					srtla_force_reload_by_name(nameBA.constData());
+					rist_force_reload_by_name(nameBA.constData());
+				}
+			},
+			Qt::QueuedConnection);
 
 		res.set_content("{\"status\":\"ok\"}", "application/json");
 		return;
@@ -729,26 +829,28 @@ static void handle_api_multistream_targets(const httplib::Request &req, httplib:
 {
 	REQUIRE_AUTH(req, res)
 	QJsonArray arr;
-	auto targets = MultistreamManager::instance().getTargets();
-	for (auto t : targets) {
-		QJsonObject obj = t->getConfig().toJson();
-		int s = t->getStatus();
-		QString statusStr = "Stopped";
-		if (s == MultistreamTarget::STARTING)
-			statusStr = "Starting";
-		else if (s == MultistreamTarget::STREAMING)
-			statusStr = "Streaming";
-		else if (s == MultistreamTarget::STOPPING)
-			statusStr = "Stopping";
-		else if (s == MultistreamTarget::RECONNECTING)
-			statusStr = "Reconnecting";
-		obj["status_str"] = statusStr;
+	run_on_main_thread([&]() {
+		auto targets = MultistreamManager::instance().getTargets();
+		for (auto t : targets) {
+			QJsonObject obj = t->getConfig().toJson();
+			int s = t->getStatus();
+			QString statusStr = "Stopped";
+			if (s == MultistreamTarget::STARTING)
+				statusStr = "Starting";
+			else if (s == MultistreamTarget::STREAMING)
+				statusStr = "Streaming";
+			else if (s == MultistreamTarget::STOPPING)
+				statusStr = "Stopping";
+			else if (s == MultistreamTarget::RECONNECTING)
+				statusStr = "Reconnecting";
+			obj["status_str"] = statusStr;
 
-		QJsonObject metrics = t->getMetrics();
-		obj["metrics"] = metrics;
+			QJsonObject metrics = t->getMetrics();
+			obj["metrics"] = metrics;
 
-		arr.append(obj);
-	}
+			arr.append(obj);
+		}
+	});
 	QJsonDocument doc(arr);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
 }
@@ -815,97 +917,100 @@ static void handle_api_multistream_manage(const httplib::Request &req, httplib::
 
 static void handle_api_obs_overview(const httplib::Request &req, httplib::Response &res)
 {
-	(void)req;
+	REQUIRE_AUTH_OR_LOCAL(req, res)
 	QJsonObject obj;
-	obj["status"] = "ok";
-	obj["connected"] = true;
+	run_on_main_thread([&]() {
+		obj["status"] = "ok";
+		obj["connected"] = true;
 
-	QJsonObject streamStatus;
-	bool isStreaming = obs_frontend_streaming_active();
-	streamStatus["outputActive"] = isStreaming;
-	streamStatus["outputState"] = isStreaming ? "OBS_WEBSOCKET_OUTPUT_STARTED" : "OBS_WEBSOCKET_OUTPUT_STOPPED";
-	obj["stream_status"] = streamStatus;
+		QJsonObject streamStatus;
+		bool isStreaming = obs_frontend_streaming_active();
+		streamStatus["outputActive"] = isStreaming;
+		streamStatus["outputState"] =
+			isStreaming ? "OBS_WEBSOCKET_OUTPUT_STARTED" : "OBS_WEBSOCKET_OUTPUT_STOPPED";
+		obj["stream_status"] = streamStatus;
 
-	obj["vcam_active"] = obs_frontend_virtualcam_active();
-	obj["replay_buffer_active"] = obs_frontend_replay_buffer_active();
-	obj["recording_active"] = obs_frontend_recording_active();
+		obj["vcam_active"] = obs_frontend_virtualcam_active();
+		obj["replay_buffer_active"] = obs_frontend_replay_buffer_active();
+		obj["recording_active"] = obs_frontend_recording_active();
 
-	obs_source_t *currentSceneSrc = obs_frontend_get_current_scene();
-	QString currentSceneName = "";
-	if (currentSceneSrc) {
-		const char *name = obs_source_get_name(currentSceneSrc);
-		if (name)
-			currentSceneName = QString::fromUtf8(name);
-	}
-	obj["current_program_scene"] = currentSceneName;
+		obs_source_t *currentSceneSrc = obs_frontend_get_current_scene();
+		QString currentSceneName = "";
+		if (currentSceneSrc) {
+			const char *name = obs_source_get_name(currentSceneSrc);
+			if (name)
+				currentSceneName = QString::fromUtf8(name);
+		}
+		obj["current_program_scene"] = currentSceneName;
 
-	struct obs_frontend_source_list sceneList = {};
-	obs_frontend_get_scenes(&sceneList);
-	QJsonArray scenesArr;
-	for (size_t i = 0; i < sceneList.sources.num; i++) {
-		obs_source_t *s = sceneList.sources.array[i];
-		if (s) {
-			const char *n = obs_source_get_name(s);
-			if (n) {
-				QJsonObject sObj;
-				sObj["sceneName"] = QString::fromUtf8(n);
-				scenesArr.append(sObj);
+		struct obs_frontend_source_list sceneList = {};
+		obs_frontend_get_scenes(&sceneList);
+		QJsonArray scenesArr;
+		for (size_t i = 0; i < sceneList.sources.num; i++) {
+			obs_source_t *s = sceneList.sources.array[i];
+			if (s) {
+				const char *n = obs_source_get_name(s);
+				if (n) {
+					QJsonObject sObj;
+					sObj["sceneName"] = QString::fromUtf8(n);
+					scenesArr.append(sObj);
+				}
 			}
 		}
-	}
-	obs_frontend_source_list_free(&sceneList);
-	obj["scenes"] = scenesArr;
+		obs_frontend_source_list_free(&sceneList);
+		obj["scenes"] = scenesArr;
 
-	QJsonArray itemsArr;
-	if (currentSceneSrc) {
-		obs_scene_t *scene = obs_scene_from_source(currentSceneSrc);
-		if (scene) {
-			obs_scene_enum_items(
-				scene,
-				[](obs_scene_t *, obs_sceneitem_t *item, void *param) -> bool {
-					auto *arr = static_cast<QJsonArray *>(param);
-					obs_source_t *itemSrc = obs_sceneitem_get_source(item);
-					if (itemSrc) {
-						const char *n = obs_source_get_name(itemSrc);
-						QJsonObject iObj;
-						iObj["sceneItemId"] = (qint64)obs_sceneitem_get_id(item);
-						iObj["sourceName"] = n ? QString::fromUtf8(n) : "";
-						iObj["sceneItemEnabled"] = obs_sceneitem_visible(item);
-						arr->append(iObj);
-					}
-					return true;
-				},
-				&itemsArr);
+		QJsonArray itemsArr;
+		if (currentSceneSrc) {
+			obs_scene_t *scene = obs_scene_from_source(currentSceneSrc);
+			if (scene) {
+				obs_scene_enum_items(
+					scene,
+					[](obs_scene_t *, obs_sceneitem_t *item, void *param) -> bool {
+						auto *arr = static_cast<QJsonArray *>(param);
+						obs_source_t *itemSrc = obs_sceneitem_get_source(item);
+						if (itemSrc) {
+							const char *n = obs_source_get_name(itemSrc);
+							QJsonObject iObj;
+							iObj["sceneItemId"] = (qint64)obs_sceneitem_get_id(item);
+							iObj["sourceName"] = n ? QString::fromUtf8(n) : "";
+							iObj["sceneItemEnabled"] = obs_sceneitem_visible(item);
+							arr->append(iObj);
+						}
+						return true;
+					},
+					&itemsArr);
+			}
+			obs_source_release(currentSceneSrc);
 		}
-		obs_source_release(currentSceneSrc);
-	}
-	obj["scene_items"] = itemsArr;
+		obj["scene_items"] = itemsArr;
 
-	struct obs_frontend_source_list transList = {};
-	obs_frontend_get_transitions(&transList);
-	QJsonArray transArr;
-	for (size_t i = 0; i < transList.sources.num; i++) {
-		obs_source_t *t = transList.sources.array[i];
-		if (t) {
-			const char *n = obs_source_get_name(t);
-			if (n) {
-				QJsonObject tObj;
-				tObj["transitionName"] = QString::fromUtf8(n);
-				transArr.append(tObj);
+		struct obs_frontend_source_list transList = {};
+		obs_frontend_get_transitions(&transList);
+		QJsonArray transArr;
+		for (size_t i = 0; i < transList.sources.num; i++) {
+			obs_source_t *t = transList.sources.array[i];
+			if (t) {
+				const char *n = obs_source_get_name(t);
+				if (n) {
+					QJsonObject tObj;
+					tObj["transitionName"] = QString::fromUtf8(n);
+					transArr.append(tObj);
+				}
 			}
 		}
-	}
-	obs_frontend_source_list_free(&transList);
-	obj["transitions"] = transArr;
+		obs_frontend_source_list_free(&transList);
+		obj["transitions"] = transArr;
 
-	obs_source_t *curTrans = obs_frontend_get_current_transition();
-	if (curTrans) {
-		const char *n = obs_source_get_name(curTrans);
-		obj["current_transition"] = n ? QString::fromUtf8(n) : "";
-		obs_source_release(curTrans);
-	} else {
-		obj["current_transition"] = "";
-	}
+		obs_source_t *curTrans = obs_frontend_get_current_transition();
+		if (curTrans) {
+			const char *n = obs_source_get_name(curTrans);
+			obj["current_transition"] = n ? QString::fromUtf8(n) : "";
+			obs_source_release(curTrans);
+		} else {
+			obj["current_transition"] = "";
+		}
+	});
 
 	QJsonDocument doc(obj);
 	res.set_content(doc.toJson(QJsonDocument::Compact).toStdString(), "application/json");
@@ -1136,6 +1241,7 @@ bool srtla_web_server_is_running()
 extern "C" void pyleirl_shutdown(void)
 {
 	srtla_web_server_stop();
+	srtla_proxy_shutdown();
 	SrtlaAutoSwitcher::instance().stop();
 	MultistreamManager::instance().shutdown();
 }

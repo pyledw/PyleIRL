@@ -43,6 +43,7 @@ void srtla_force_reload_by_name(const char *name);
 void srtla_force_reload_all();
 char *srtla_get_frpc_path(void);
 bool srtla_is_audio_starved(int listen_port);
+bool rist_is_audio_starved(int listen_port);
 extern "C" bool srtla_is_media_playing(int listen_port);
 extern "C" bool rist_is_media_playing(int listen_port);
 
@@ -566,16 +567,18 @@ void SrtlaStatusWidget::updateStatus()
 
 			for (int i = 0; i < groupsArray.size(); i++) {
 				QJsonObject gObj = groupsArray[i].toObject();
+				QString gProto = gObj["protocol"].toString("srtla").toLower();
 				QString groupIdStr = QString::number(gObj["id"].toVariant().toULongLong());
 				QString listenPortStr = QString::number(gObj["listen_port"].toInt());
-				QString uniqueGroupIdStr = listenPortStr + "_" + groupIdStr;
+				QString uniqueGroupIdStr = gProto + "_" + listenPortStr + "_" + groupIdStr;
 				currentGroupIds.insert(uniqueGroupIdStr);
 
+				QString protoBadge = gProto.toUpper();
 				QString nodeName = isUltraCompact
-					? QString(":%1 (#%2)").arg(listenPortStr, groupIdStr)
+					? QString("[%1] :%2 (#%3)").arg(protoBadge, listenPortStr, groupIdStr)
 					: (isCompact
-						? QString("Port %1 (#%2)").arg(listenPortStr, groupIdStr)
-						: QString("Port %1 (Device #%2)").arg(listenPortStr, groupIdStr));
+						? QString("[%1] Port %2 (#%3)").arg(protoBadge, listenPortStr, groupIdStr)
+						: QString("[%1] Port %2 (Device #%3)").arg(protoBadge, listenPortStr, groupIdStr));
 
 				QTreeWidgetItem *groupItem = nullptr;
 				for (int k = 0; k < treeWidget->topLevelItemCount(); ++k) {
@@ -626,7 +629,9 @@ void SrtlaStatusWidget::updateStatus()
 						.arg(rtt));
 				}
 
-				if (srtla_is_audio_starved(listenPortStr.toInt())) {
+				bool groupStarved = (gProto == "rist") ? rist_is_audio_starved(listenPortStr.toInt())
+								       : srtla_is_audio_starved(listenPortStr.toInt());
+				if (groupStarved) {
 					groupItem->setText(0, nodeName + (isUltraCompact ? " ⚠️" : "  [⚠️ DESYNC]"));
 					groupItem->setForeground(0, QBrush(QColor("#f85149")));
 				} else {
@@ -965,15 +970,24 @@ void rist_force_restart_all();
 
 static QProcess *frpcProcess = nullptr;
 
+extern "C" void srtla_proxy_shutdown()
+{
+	if (frpcProcess) {
+		if (frpcProcess->state() != QProcess::NotRunning) {
+			frpcProcess->kill();
+			frpcProcess->waitForFinished(1000);
+		}
+		delete frpcProcess;
+		frpcProcess = nullptr;
+	}
+}
+
 extern "C" void srtla_proxy_settings_changed()
 {
 	if (!frpcProcess) {
 		frpcProcess = new QProcess();
-		QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, [=]() {
-			if (frpcProcess) {
-				frpcProcess->kill();
-				frpcProcess->waitForFinished(1000);
-			}
+		QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, []() {
+			srtla_proxy_shutdown();
 		});
 	}
 
@@ -999,7 +1013,38 @@ extern "C" void srtla_proxy_settings_changed()
 		return; // Missing configuration
 	}
 
-	// Write frpc.ini
+	// Expand comma-separated ports and port ranges (e.g. "5000, 5001, 5005-5008") into discrete ports
+	QVector<int> expandedPorts;
+	const QStringList tokens = forwardPorts.split(',', Qt::SkipEmptyParts);
+	for (const QString &rawTok : tokens) {
+		QString tok = rawTok.trimmed();
+		if (tok.contains('-')) {
+			QStringList bounds = tok.split('-', Qt::SkipEmptyParts);
+			if (bounds.size() == 2) {
+				int startP = bounds[0].trimmed().toInt();
+				int endP = bounds[1].trimmed().toInt();
+				if (startP > 0 && endP >= startP && endP <= 65535 && (endP - startP) <= 100) {
+					for (int p = startP; p <= endP; ++p) {
+						if (!expandedPorts.contains(p))
+							expandedPorts.append(p);
+					}
+				}
+			}
+		} else {
+			int p = tok.toInt();
+			if (p > 0 && p <= 65535 && !expandedPorts.contains(p)) {
+				expandedPorts.append(p);
+			}
+		}
+	}
+
+	if (expandedPorts.isEmpty()) {
+		obs_log(LOG_WARNING, "[PyleIRL Proxy] No valid UDP ports found in ForwardPorts '%s'",
+			forwardPorts.toUtf8().constData());
+		return;
+	}
+
+	// Write frpc.ini with individual UDP sections per port (compatible with frp v0.58.1)
 	QString configDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
 	QDir().mkpath(configDir);
 	QString iniPath = configDir + "/frpc.ini";
@@ -1014,12 +1059,13 @@ extern "C" void srtla_proxy_settings_changed()
 			out << "token = " << authToken << "\n";
 		}
 
-		// Handle port ranges/lists, e.g., 5000-5010 or 5000,5001
-		out << "\n[srtla_udp]\n";
-		out << "type = udp\n";
-		out << "local_ip = 127.0.0.1\n";
-		out << "local_port = " << forwardPorts << "\n";
-		out << "remote_port = " << forwardPorts << "\n";
+		for (int p : expandedPorts) {
+			out << "\n[pyleirl_udp_" << p << "]\n";
+			out << "type = udp\n";
+			out << "local_ip = 127.0.0.1\n";
+			out << "local_port = " << p << "\n";
+			out << "remote_port = " << p << "\n";
+		}
 		file.close();
 	}
 

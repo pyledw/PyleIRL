@@ -156,6 +156,8 @@ Manual testing scenarios:
 typedef struct srtla_ctx {
     int _srtla_sock;
     struct sockaddr_storage _srt_addr;
+    pthread_mutex_t _groups_mutex;
+    volatile int _reset_requested;
     conn_group_t *_groups;
     int _group_count;
     long _active_connections;
@@ -1092,6 +1094,8 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   ctx->_srtla_sock = -1;
   ctx->_listen_port = srtla_port;
   ctx->_group_seq = 1;
+  pthread_mutex_init(&ctx->_groups_mutex, NULL);
+  int exit_code = 0;
   
   pthread_mutex_lock(&global_ctx_mutex);
   int ctx_idx = -1;
@@ -1106,6 +1110,7 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   
   if (ctx_idx == -1) {
       err("Maximum SRTLA instances reached!");
+      pthread_mutex_destroy(&ctx->_groups_mutex);
       free(ctx);
       return -1;
   }
@@ -1121,17 +1126,19 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   // Try to detect if the SRT server is reachable.
   int ret = resolve_srt_addr((char*)srt_host, srt_port_str, stop_flag);
   if (ret < 0) {
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 
 #ifdef _WIN32
-  // Windows'ta urandom yerine CryptGenRandom kullanacağız, bu değişkene ihtiyaç yok
+  // Windows uses CryptGenRandom instead of urandom
 #else
   // urandom is used to generate random ids
   urandom = fopen("/dev/urandom", "rb");
   if (urandom == NULL) {
     perror("failed to open urandom\n");
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 #endif
 
@@ -1140,7 +1147,8 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   socket_epoll = epoll_create(1000); // the number is ignored since Linux 2.6.8
   if (socket_epoll < 0) {
     perror("epoll_create");
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 #endif
 
@@ -1159,7 +1167,8 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   if (srtla_sock < 0) {
     err("socket creation failed: %s\n", sock_err_str());
     srtla_sock = -1;
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 #ifdef _WIN32
   {
@@ -1205,18 +1214,16 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   ret = bind(srtla_sock, (const struct sockaddr *)&listen_addr, sizeof(struct sockaddr_in));
   if (ret < 0) {
     err("bind failed on port %d: %s\n", srtla_port, sock_err_str());
-    close_socket(srtla_sock);
-    srtla_sock = -1;
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 
 #ifdef __linux__
   ret = epoll_add(srtla_sock, EPOLLIN, NULL);
   if (ret != 0) {
     err("failed to add the srtla sock to the epoll\n");
-    close_socket(srtla_sock);
-    srtla_sock = -1;
-    return -1;
+    exit_code = -1;
+    goto cleanup_ctx;
   }
 #endif
 
@@ -1234,65 +1241,91 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
     if (ret != 0) {
       err("Failed to get the timestamp\n");
     }
-    int group_cnt;
-    for (int i = 0; i < eventcnt; i++) {
-      group_cnt = group_count;
-      if (events[i].data.ptr == NULL) {
-        handle_srtla_data(ts);
-      } else {
-        handle_srt_data((conn_group_t*)events[i].data.ptr);
+    pthread_mutex_lock(&current_ctx->_groups_mutex);
+    if (current_ctx->_reset_requested) {
+      conn_group_t *rg = groups;
+      while (rg) {
+        conn_group_t *rnext = rg->next;
+        group_destroy(rg, NULL);
+        rg = rnext;
       }
-      if (group_count < group_cnt) break;
+      groups = NULL;
+      group_count = 0;
+      srtla_active_connections = 0;
+      current_ctx->_reset_requested = 0;
+    } else {
+      int group_cnt;
+      for (int i = 0; i < eventcnt; i++) {
+        group_cnt = group_count;
+        if (events[i].data.ptr == NULL) {
+          handle_srtla_data(ts);
+        } else {
+          handle_srt_data((conn_group_t*)events[i].data.ptr);
+        }
+        if (group_count < group_cnt) break;
+      }
     }
     connection_cleanup(ts);
+    pthread_mutex_unlock(&current_ctx->_groups_mutex);
 #else
     time_t ts = 0;
     int ret = get_seconds(&ts);
     if (ret != 0) {
       err("Failed to get the timestamp\n");
     }
-    // Windows için select() ile hem srtla_sock hem de tüm aktif SRT socket'lerini dinle
     fd_set readfds;
     FD_ZERO(&readfds);
     int maxfd = srtla_sock;
     FD_SET(srtla_sock, &readfds);
+
+    pthread_mutex_lock(&current_ctx->_groups_mutex);
+    if (current_ctx->_reset_requested) {
+      conn_group_t *rg = groups;
+      while (rg) {
+        conn_group_t *rnext = rg->next;
+        group_destroy(rg, NULL);
+        rg = rnext;
+      }
+      groups = NULL;
+      group_count = 0;
+      srtla_active_connections = 0;
+      current_ctx->_reset_requested = 0;
+    }
     for (conn_group_t *g = groups; g != NULL; g = g->next) {
       if (g->srt_sock > 0) {
         FD_SET(g->srt_sock, &readfds);
         if (g->srt_sock > maxfd) maxfd = g->srt_sock;
       }
     }
+    pthread_mutex_unlock(&current_ctx->_groups_mutex);
+
     struct timeval tv = {0, 100000}; // 100ms
-#ifdef _WIN32
-    __try {
-#endif
-      int ready = select(maxfd + 1, &readfds, NULL, NULL, &tv);
-      if (ready > 0) {
-        if (FD_ISSET(srtla_sock, &readfds)) {
-          handle_srtla_data(ts);
-        }
-        for (conn_group_t *g = groups; g != NULL; g = g->next) {
-          if (g->srt_sock > 0 && FD_ISSET(g->srt_sock, &readfds)) {
-            handle_srt_data(g);
-          }
-        }    
+    int ready = select(maxfd + 1, &readfds, NULL, NULL, &tv);
+    pthread_mutex_lock(&current_ctx->_groups_mutex);
+    if (ready > 0) {
+      if (FD_ISSET(srtla_sock, &readfds)) {
+        handle_srtla_data(ts);
       }
-      connection_cleanup(ts);
-#ifdef _WIN32
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-      err("SEH EXCEPTION in srtla_rec_main loop! Ignoring to prevent OBS crash.");
+      for (conn_group_t *g = groups; g != NULL; g = g->next) {
+        if (g->srt_sock > 0 && FD_ISSET(g->srt_sock, &readfds)) {
+          handle_srt_data(g);
+        }
+      }
     }
-#endif
+    connection_cleanup(ts);
+    pthread_mutex_unlock(&current_ctx->_groups_mutex);
 #endif
   } // while loop end
   current_ctx->_is_listening = false;
 
+cleanup_ctx:
   if (srtla_sock >= 0) {
     close_socket(srtla_sock);
     srtla_sock = -1;
   }
 
-  // Group cleanup
+  // Group cleanup under _groups_mutex
+  pthread_mutex_lock(&current_ctx->_groups_mutex);
   conn_group_t *g = groups;
   while (g) {
     conn_group_t *next = g->next;
@@ -1302,15 +1335,17 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
   groups = NULL;
   group_count = 0;
   srtla_active_connections = 0;
+  pthread_mutex_unlock(&current_ctx->_groups_mutex);
   
   pthread_mutex_lock(&global_ctx_mutex);
   global_contexts[ctx_idx] = NULL;
   pthread_mutex_unlock(&global_ctx_mutex);
   
+  pthread_mutex_destroy(&ctx->_groups_mutex);
   free(ctx);
   current_ctx = NULL;
   
-  return 0;
+  return exit_code;
 }
 
 #include <stdbool.h>
@@ -1334,67 +1369,79 @@ void srtla_get_connection_stats(bool *is_listening, int *active_groups, int *act
 
 extern void srtla_get_external_stats(double *quality, uint32_t *lost, uint32_t *retries, uint32_t *queue, uint32_t *rtt);
 
+#include <stdarg.h>
+static void append_jsonf(char *buf, int max_len, int *offset, const char *fmt, ...) {
+    if (!buf || !offset || *offset >= max_len - 1)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    int rem = max_len - *offset;
+    int written = vsnprintf(buf + *offset, (size_t)rem, fmt, args);
+    va_end(args);
+    if (written > 0) {
+        if (written >= rem) {
+            *offset = max_len - 1;
+        } else {
+            *offset += written;
+        }
+    }
+}
+
 void srtla_get_connection_details(int *listen_port, int *failed_conns, char* out_buffer, int max_len) {
     *listen_port = 0; // Deprecated single port
     *failed_conns = 0;
     int offset = 0;
     
     if (out_buffer && max_len > 0) {
-        offset += snprintf(out_buffer + offset, max_len - offset, "{");
+        out_buffer[0] = '\0';
+        append_jsonf(out_buffer, max_len, &offset, "{\"ports\":[");
         
         pthread_mutex_lock(&global_ctx_mutex);
         
-        // Add active ports array
-        offset += snprintf(out_buffer + offset, max_len - offset, "\"ports\":[");
         bool first_port = true;
         for (int i = 0; i < MAX_SRTLA_INSTANCES; i++) {
             srtla_ctx_t *ctx = global_contexts[i];
             if (ctx && ctx->_is_listening) {
-                if (!first_port) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+                if (!first_port) append_jsonf(out_buffer, max_len, &offset, ",");
                 first_port = false;
-                offset += snprintf(out_buffer + offset, max_len - offset, "%d", ctx->_listen_port);
-                *listen_port = ctx->_listen_port; // Set legacy int to the last port found
+                append_jsonf(out_buffer, max_len, &offset, "%d", ctx->_listen_port);
+                *listen_port = ctx->_listen_port;
             }
         }
-        offset += snprintf(out_buffer + offset, max_len - offset, "],");
+        append_jsonf(out_buffer, max_len, &offset, "],\"groups\":[");
         
-        // Add groups array
-        offset += snprintf(out_buffer + offset, max_len - offset, "\"groups\":[");
         bool first_group = true;
         for (int i = 0; i < MAX_SRTLA_INSTANCES; i++) {
             srtla_ctx_t *ctx = global_contexts[i];
             if (ctx) {
                 *failed_conns += ctx->_failed_connections;
-#ifdef _WIN32
-                __try {
-#endif
+                pthread_mutex_lock(&ctx->_groups_mutex);
                 conn_group_t *g = ctx->_groups;
                 while (g && offset < max_len - 1) {
-                    if (!first_group) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+                    if (!first_group) append_jsonf(out_buffer, max_len, &offset, ",");
                     first_group = false;
                     double ext_quality = 100.0;
                     uint32_t ext_lost = 0, ext_retries = 0, ext_queue = 0, ext_rtt = 0;
                     srtla_get_external_stats(&ext_quality, &ext_lost, &ext_retries, &ext_queue, &ext_rtt);
-                    offset += snprintf(out_buffer + offset, max_len - offset, "{\"id\":%llu,\"bytes\":%llu,\"listen_port\":%d,\"quality\":%.1f,\"lost\":%u,\"retries\":%u,\"missing_queue\":%u,\"rtt\":%u,\"conns\":[", 
+                    append_jsonf(out_buffer, max_len, &offset,
+                        "{\"id\":%llu,\"protocol\":\"srtla\",\"bytes\":%llu,\"listen_port\":%d,\"quality\":%.1f,\"lost\":%u,\"retries\":%u,\"missing_queue\":%u,\"rtt\":%u,\"conns\":[",
                         (unsigned long long)g->logical_group_id, (unsigned long long)g->bytes_received, ctx->_listen_port, ext_quality, ext_lost, ext_retries, ext_queue, ext_rtt);
                     
                     conn_t *c = g->conns;
                     while (c && offset < max_len - 1) {
-                        offset += snprintf(out_buffer + offset, max_len - offset, "{\"ip\":\"%s\",\"port\":%d,\"bytes\":%llu}", 
+                        append_jsonf(out_buffer, max_len, &offset, "{\"ip\":\"%s\",\"port\":%d,\"bytes\":%llu}",
                             print_addr((struct sockaddr*)&c->addr), port_no((struct sockaddr*)&c->addr), (unsigned long long)c->bytes_received);
                         c = c->next;
-                        if (c) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+                        if (c) append_jsonf(out_buffer, max_len, &offset, ",");
                     }
-                    offset += snprintf(out_buffer + offset, max_len - offset, "]}");
+                    append_jsonf(out_buffer, max_len, &offset, "]}");
                     g = g->next;
                 }
-#ifdef _WIN32
-                } __except(EXCEPTION_EXECUTE_HANDLER) {}
-#endif
+                pthread_mutex_unlock(&ctx->_groups_mutex);
             }
         }
         pthread_mutex_unlock(&global_ctx_mutex);
-        snprintf(out_buffer + offset, max_len - offset, "]}");
+        append_jsonf(out_buffer, max_len, &offset, "]}");
     }
 }
 
@@ -1404,17 +1451,13 @@ uint64_t srtla_get_total_bytes(int listen_port) {
     for (int i = 0; i < MAX_SRTLA_INSTANCES; i++) {
         srtla_ctx_t *ctx = global_contexts[i];
         if (ctx && ctx->_listen_port == listen_port) {
-#ifdef _WIN32
-            __try {
-#endif
-                conn_group_t *g = ctx->_groups;
-                while (g) {
-                    total += g->bytes_received;
-                    g = g->next;
-                }
-#ifdef _WIN32
-            } __except(EXCEPTION_EXECUTE_HANDLER) {}
-#endif
+            pthread_mutex_lock(&ctx->_groups_mutex);
+            conn_group_t *g = ctx->_groups;
+            while (g) {
+                total += g->bytes_received;
+                g = g->next;
+            }
+            pthread_mutex_unlock(&ctx->_groups_mutex);
             break;
         }
     }
@@ -1455,32 +1498,9 @@ void srtla_reset_group_by_port(int listen_port) {
     for (int i = 0; i < MAX_SRTLA_INSTANCES; i++) {
         srtla_ctx_t *ctx = global_contexts[i];
         if (ctx && ctx->_listen_port == listen_port) {
-#ifdef _WIN32
-            __try {
-#endif
-                conn_group_t *g = ctx->_groups;
-                while (g) {
-                    conn_group_t *next = g->next;
-                    if (g->srt_sock > 0) {
-                        close_socket(g->srt_sock);
-                        g->srt_sock = -1;
-                    }
-                    for (conn_t *c = g->conns; c != NULL;) {
-                        conn_t *c_next = c->next;
-#ifdef _WIN32
-                        InterlockedDecrement(&ctx->_active_connections);
-#endif
-                        free(c);
-                        c = c_next;
-                    }
-                    free(g);
-                    g = next;
-                }
-                ctx->_groups = NULL;
-                ctx->_group_count = 0;
-#ifdef _WIN32
-            } __except(EXCEPTION_EXECUTE_HANDLER) {}
-#endif
+            pthread_mutex_lock(&ctx->_groups_mutex);
+            ctx->_reset_requested = 1;
+            pthread_mutex_unlock(&ctx->_groups_mutex);
             break;
         }
     }

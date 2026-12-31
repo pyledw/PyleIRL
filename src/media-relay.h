@@ -29,6 +29,9 @@ struct media_relay {
 	const char *proto_json_id; /* "srtla" or "rist" */
 	struct media_relay_ops ops;
 
+	/* Lifecycle mutex serializing stop/reload operations across UI & worker threads */
+	pthread_mutex_t op_mutex;
+
 	/* Protected by media_mutex */
 	pthread_mutex_t media_mutex;
 	obs_source_t *media_source;

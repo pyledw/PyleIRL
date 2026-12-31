@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <util/bmem.h>
+#include <util/dstr.h>
 #include <obs-module.h>
 #include <jansson.h>
 #include <pthread.h>
@@ -471,36 +472,31 @@ uint64_t rist_get_total_bytes(int listen_port) {
 void rist_get_connection_details(char* out_buffer, int max_len) {
     if (!out_buffer || max_len <= 0) return;
     
-    int offset = 0;
-    offset += snprintf(out_buffer + offset, max_len - offset, "{");
+    struct dstr json = {0};
+    dstr_init_copy(&json, "{\"ports\":[");
     
     pthread_mutex_lock(&global_rist_mutex);
     
-    // Add active ports array
-    offset += snprintf(out_buffer + offset, max_len - offset, "\"ports\":[");
     bool first_port = true;
     for (int i = 0; i < MAX_RIST_INSTANCES; i++) {
         rist_ctx_info_t *info = global_rist_contexts[i];
         if (info && info->is_listening) {
-            if (!first_port) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+            if (!first_port) dstr_cat(&json, ",");
             first_port = false;
-            offset += snprintf(out_buffer + offset, max_len - offset, "%d", info->listen_port);
+            dstr_catf(&json, "%d", info->listen_port);
         }
     }
-    offset += snprintf(out_buffer + offset, max_len - offset, "],");
+    dstr_cat(&json, "],\"groups\":[");
     
-    // Add groups array
-    offset += snprintf(out_buffer + offset, max_len - offset, "\"groups\":[");
     bool first_group = true;
     for (int i = 0; i < MAX_RIST_INSTANCES; i++) {
         rist_ctx_info_t *info = global_rist_contexts[i];
         if (info && info->is_listening) {
-            if (!first_group) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+            if (!first_group) dstr_cat(&json, ",");
             first_group = false;
             
-            // Re-format RIST JSON into SRTLA JSON format
-            // Group ID for RIST can just be the listen port + 10000 to keep it unique
-            offset += snprintf(out_buffer + offset, max_len - offset, "{\"id\":%llu,\"bytes\":%llu,\"listen_port\":%d,\"quality\":%.1f,\"lost\":%u,\"retries\":%u,\"missing_queue\":%u,\"rtt\":%u,\"conns\":[", 
+            dstr_catf(&json,
+                "{\"id\":%llu,\"protocol\":\"rist\",\"bytes\":%llu,\"listen_port\":%d,\"quality\":%.1f,\"lost\":%u,\"retries\":%u,\"missing_queue\":%u,\"rtt\":%u,\"conns\":[",
                 (unsigned long long)(info->listen_port + 10000), (unsigned long long)info->total_bytes, info->listen_port, info->quality,
                 info->lost_packets, info->retries, info->missing_queue, info->rtt);
             
@@ -508,16 +504,18 @@ void rist_get_connection_details(char* out_buffer, int max_len) {
             uint64_t now_ms = os_gettime_ns() / 1000000;
             for (int p = 0; p < 32; p++) {
                 if (info->peers[p].last_seen_ms > 0 && (now_ms - info->peers[p].last_seen_ms <= 2000)) {
-                    if (!first_conn) offset += snprintf(out_buffer + offset, max_len - offset, ",");
+                    if (!first_conn) dstr_cat(&json, ",");
                     first_conn = false;
                     
-                    offset += snprintf(out_buffer + offset, max_len - offset, "{\"ip\":\"%s\",\"port\":%d,\"bytes\":%llu}", 
+                    dstr_catf(&json, "{\"ip\":\"%s\",\"port\":%d,\"bytes\":%llu}",
                         info->peers[p].ip, info->peers[p].port, (unsigned long long)info->peers[p].cumulative_bytes);
                 }
             }
-            offset += snprintf(out_buffer + offset, max_len - offset, "]}");
+            dstr_cat(&json, "]}");
         }
     }
     pthread_mutex_unlock(&global_rist_mutex);
-    snprintf(out_buffer + offset, max_len - offset, "]}");
+    dstr_cat(&json, "]}");
+    snprintf(out_buffer, (size_t)max_len, "%s", json.array ? json.array : "{\"ports\":[],\"groups\":[]}");
+    dstr_free(&json);
 }
