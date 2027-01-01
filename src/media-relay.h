@@ -43,6 +43,7 @@ struct media_relay {
 	int listen_port;
 	int local_port;
 	int latency;
+	int player_buffer_ms;
 	char *playback_engine;
 	bool hw_decode;
 	bool adaptive_sync;

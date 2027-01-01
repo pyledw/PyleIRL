@@ -497,33 +497,89 @@ static obs_source_t *media_relay_create_internal_source(struct media_relay *rela
 
 	bool use_vlc = (relay->playback_engine && strcmp(relay->playback_engine, "vlc") == 0);
 	bool use_irl_source = (relay->playback_engine && strcmp(relay->playback_engine, "irl_source") == 0);
+	bool use_smooth_media = (relay->playback_engine && strcmp(relay->playback_engine, "smooth_media") == 0);
+
+	bool is_srtla = (relay->proto == MEDIA_RELAY_PROTO_SRTLA);
+	int effective_latency_ms = (relay->latency > 0) ? relay->latency : 4000;
+	long long latency_us = (long long)effective_latency_ms * 1000LL;
+	int timeout_sec = is_srtla ? 90 : ((effective_latency_ms / 1000) + 5);
+	int rw_timeout_us = is_srtla ? 90000000 : ((effective_latency_ms + 5000) * 1000);
+	int buffer_target = (relay->player_buffer_ms >= 100) ? relay->player_buffer_ms : (is_srtla ? 1500 : 1200);
+
+	if (use_smooth_media) {
+		obs_data_t *sm_settings = obs_data_create();
+		obs_data_set_string(sm_settings, "input", url);
+		obs_data_set_string(sm_settings, "profile", "custom");
+		obs_data_set_int(sm_settings, "stall_timeout_s", timeout_sec);
+		obs_data_set_bool(sm_settings, "adaptive_buffer", relay->adaptive_sync);
+		obs_data_set_int(sm_settings, "buffer_ms", buffer_target);
+		obs_data_set_int(sm_settings, "max_buffer_ms", buffer_target + 1500);
+		obs_data_set_int(sm_settings, "catchup_pct", relay->adaptive_sync ? 5 : 0);
+		obs_data_set_bool(sm_settings, "keep_pitch", true);
+		obs_data_set_bool(sm_settings, "hw_decode", relay->hw_decode);
+		obs_data_set_bool(sm_settings, "hide_corrupt", false);
+		obs_data_set_bool(sm_settings, "close_when_inactive", false);
+
+		char ffmpeg_opts[256];
+		if (is_srtla) {
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=+genpts recv_buffer_size=16777216 latency=%lld rw_timeout=%d",
+				 latency_us, rw_timeout_us);
+		} else {
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=+genpts recv_buffer_size=16777216 buffer_size=16777216 overrun_nonfatal=1 rw_timeout=%d",
+				 rw_timeout_us);
+		}
+		obs_data_set_string(sm_settings, "ffmpeg_options", ffmpeg_opts);
+
+		new_media = obs_source_create_private("smooth_media_source", source_name, sm_settings);
+		obs_data_release(sm_settings);
+
+		if (!new_media) {
+			obs_log(LOG_WARNING,
+				"[%s] Smooth Media Source creation failed (is obs-smooth-media installed?). Falling back to IRL Source / FFmpeg.",
+				relay->proto_label);
+			use_smooth_media = false;
+			use_irl_source = true;
+		} else {
+			obs_log(LOG_INFO,
+				"[%s] Created internal smooth_media_source on local port %d (buffer=%dms, latency=%dms, adaptive_sync=%s)",
+				relay->proto_label, relay->local_port, buffer_target, effective_latency_ms,
+				relay->adaptive_sync ? "true" : "false");
+		}
+	}
 
 	if (use_irl_source) {
 		obs_data_t *irl_settings = obs_data_create();
 		obs_data_set_string(irl_settings, "url", url);
 		obs_data_set_int(irl_settings, "reconnect_delay", 1);
 
-		bool is_srtla = (relay->proto == MEDIA_RELAY_PROTO_SRTLA);
-		int timeout_sec = is_srtla ? 90 : ((relay->latency / 1000) + 5);
-		int rw_timeout_us = is_srtla ? 90000000 : ((relay->latency + 5000) * 1000);
-		int buffer_target = is_srtla ? 1000 : 800;
-
 		obs_data_set_int(irl_settings, "timeout_sec", timeout_sec);
 		obs_data_set_int(irl_settings, "timeout", rw_timeout_us);
 		obs_data_set_int(irl_settings, "connect_timeout", rw_timeout_us);
 		obs_data_set_int(irl_settings, "buffer_target_ms", buffer_target);
+		obs_data_set_int(irl_settings, "catchup_percent", 5);
 
 		obs_data_set_bool(irl_settings, "low_latency_audio", false);
 		obs_data_set_bool(irl_settings, "adaptive_speed", relay->adaptive_sync);
-		obs_data_set_bool(irl_settings, "hw_decode", relay->hw_decode);
+		/* obs-irl-source v2.x uses integer enum for hw_decode: 0 = Auto (On), 1 = Off (Software) */
+		obs_data_set_int(irl_settings, "hw_decode", relay->hw_decode ? 0 : 1);
+		obs_data_set_bool(irl_settings, "clear_on_disconnect", false);
 		obs_data_set_bool(irl_settings, "clear_on_media_end", false);
 		obs_data_set_bool(irl_settings, "restart_on_activate", false);
 		obs_data_set_bool(irl_settings, "close_when_inactive", false);
 
 		char ffmpeg_opts[256];
-		snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
-			 "fflags=nobuffer+discardcorrupt+genpts probesize=1048576 analyzeduration=2000000 rw_timeout=%d",
-			 rw_timeout_us);
+		if (is_srtla) {
+			/* Do NOT pass nobuffer or discardcorrupt; pass latency in microseconds to override irl_source's 200ms default */
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=+genpts recv_buffer_size=16777216 latency=%lld rw_timeout=%d",
+				 latency_us, rw_timeout_us);
+		} else {
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=+genpts recv_buffer_size=16777216 buffer_size=16777216 overrun_nonfatal=1 rw_timeout=%d",
+				 rw_timeout_us);
+		}
 		obs_data_set_string(irl_settings, "ffmpeg_options", ffmpeg_opts);
 
 		new_media = obs_source_create_private("irl_source", source_name, irl_settings);
@@ -535,8 +591,10 @@ static obs_source_t *media_relay_create_internal_source(struct media_relay *rela
 				relay->proto_label);
 			use_irl_source = false;
 		} else {
-			obs_log(LOG_INFO, "[%s] Created internal irl_source on local port %d (adaptive_sync=%s)",
-				relay->proto_label, relay->local_port, relay->adaptive_sync ? "true" : "false");
+			obs_log(LOG_INFO,
+				"[%s] Created internal irl_source on local port %d (buffer=%dms, latency=%dms, hw_decode=%s, adaptive_sync=%s)",
+				relay->proto_label, relay->local_port, buffer_target, effective_latency_ms,
+				relay->hw_decode ? "auto" : "off", relay->adaptive_sync ? "true" : "false");
 		}
 	} else if (use_vlc) {
 		obs_data_t *vlc_settings = obs_data_create();
@@ -575,7 +633,7 @@ static obs_source_t *media_relay_create_internal_source(struct media_relay *rela
 		}
 	}
 
-	if (!use_vlc && !use_irl_source) {
+	if (!use_vlc && !use_irl_source && !use_smooth_media) {
 		obs_data_t *media_settings = obs_data_create();
 		obs_data_set_string(media_settings, "input", url);
 		obs_data_set_bool(media_settings, "is_local_file", false);
@@ -587,9 +645,15 @@ static obs_source_t *media_relay_create_internal_source(struct media_relay *rela
 		obs_data_set_int(media_settings, "buffering_mb", 0);
 
 		char ffmpeg_opts[256];
-		snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
-			 "fflags=nobuffer+discardcorrupt+genpts probesize=1048576 analyzeduration=2000000 rw_timeout=%d",
-			 (relay->latency + 5000) * 1000);
+		if (is_srtla) {
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=nobuffer+genpts recv_buffer_size=16777216 latency=%lld probesize=1048576 analyzeduration=2000000 rw_timeout=%d",
+				 latency_us, rw_timeout_us);
+		} else {
+			snprintf(ffmpeg_opts, sizeof(ffmpeg_opts),
+				 "fflags=nobuffer+genpts recv_buffer_size=16777216 buffer_size=16777216 overrun_nonfatal=1 probesize=1048576 analyzeduration=2000000 rw_timeout=%d",
+				 rw_timeout_us);
+		}
 		obs_data_set_string(media_settings, "ffmpeg_options", ffmpeg_opts);
 
 		new_media = obs_source_create_private("ffmpeg_source", source_name, media_settings);
@@ -606,9 +670,11 @@ static obs_source_t *media_relay_create_internal_source(struct media_relay *rela
 	if (new_media) {
 		obs_source_set_muted(new_media, true);
 		obs_source_set_audio_mixers(new_media, 0);
-		obs_source_set_monitoring_type(new_media, OBS_MONITORING_TYPE_NONE);
+		if (obs_source_get_monitoring_type(new_media) != OBS_MONITORING_TYPE_NONE) {
+			obs_source_set_monitoring_type(new_media, OBS_MONITORING_TYPE_NONE);
+		}
 
-		if (!use_vlc && !use_irl_source) {
+		if (!use_vlc && !use_irl_source && !use_smooth_media) {
 			obs_source_set_async_decoupled(new_media, true);
 			obs_source_set_async_unbuffered(new_media, true);
 		}
@@ -746,6 +812,7 @@ void media_relay_init(struct media_relay *relay, obs_source_t *owner_source, enu
 	if (ops) {
 		relay->ops = *ops;
 	}
+	relay->player_buffer_ms = 1500;
 	relay->adaptive_sync = true;
 	relay->current_audio_db = -100.0f;
 	relay->diag_min_gap = (uint64_t)-1;
@@ -923,16 +990,18 @@ void media_relay_add_common_properties(obs_properties_t *props, const char *bind
 	obs_property_t *engine_list = obs_properties_add_list(props, "playback_engine", "Playback Engine",
 							      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(engine_list, "IRL Source (Perfect Sync - Recommended)", "irl_source");
+	obs_property_list_add_string(engine_list, "Smooth Media (obs-smooth-media)", "smooth_media");
 	obs_property_list_add_string(engine_list, "FFmpeg (Built-in Media Source)", "ffmpeg");
 	obs_property_list_add_string(engine_list, "VLC (VLC Video Source - Legacy)", "vlc");
 
 	obs_properties_add_bool(props, "hw_decode", "Hardware Decoding");
-	obs_properties_add_bool(props, "adaptive_sync", "Adaptive A/V Catch-up (IRL Source)");
+	obs_properties_add_bool(props, "adaptive_sync", "Adaptive A/V Catch-up (IRL / Smooth Media)");
 	obs_properties_add_int(props, "audio_sync_offset_ms", "Audio Sync Offset (ms)", -5000, 5000, 10);
 
 	obs_properties_add_text(props, "listen_ip", bind_ip_label, OBS_TEXT_DEFAULT);
 	obs_properties_add_int(props, "listen_port", port_label, 1, 65535, 1);
-	obs_properties_add_int(props, "latency", "Latency/Buffer (ms)", 100, 30000, 100);
+	obs_properties_add_int(props, "latency", "Transport Latency / ARQ (ms)", 100, 30000, 100);
+	obs_properties_add_int(props, "player_buffer_ms", "Player Jitter Buffer (ms)", 100, 8000, 100);
 }
 
 void media_relay_set_common_defaults(obs_data_t *settings)
@@ -944,6 +1013,7 @@ void media_relay_set_common_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, "audio_sync_offset_ms", 0);
 	obs_data_set_default_int(settings, "listen_port", 5000);
 	obs_data_set_default_int(settings, "latency", 4000);
+	obs_data_set_default_int(settings, "player_buffer_ms", 1500);
 }
 
 /* =========================================================================

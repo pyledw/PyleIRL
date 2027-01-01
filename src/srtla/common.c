@@ -100,12 +100,24 @@ int is_fatal_udp_error(int err) {
 #endif
 }
 
+static void expand_udp_socket_buffers(int s) {
+  int buf_8mb = 8 * 1024 * 1024;
+  int buf_2mb = 2 * 1024 * 1024;
+  if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+  }
+  if (setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+  }
+}
+
 /* Create a UDP socket and apply platform-specific hardening (Windows SIO_UDP_CONNRESET) */
 int create_udp_socket() {
   int s;
 #ifdef _WIN32
   s = (int)socket(AF_INET, SOCK_DGRAM, 0);
   if (s == INVALID_SOCKET) return -1;
+  expand_udp_socket_buffers(s);
   // Disable ICMP port unreachable generating WSAECONNRESET on recv/send
   // Some Windows toolchains may not define SIO_UDP_CONNRESET; only call when available.
   #ifdef SIO_UDP_CONNRESET
@@ -118,6 +130,9 @@ int create_udp_socket() {
   #endif
 #else
   s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s >= 0) {
+    expand_udp_socket_buffers(s);
+  }
 #endif
   return s;
 }

@@ -1184,6 +1184,16 @@ int srtla_rec_main(const char *listen_ip, int srtla_port, const char *srt_host, 
 
   int optval = 1;
   setsockopt(srtla_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&optval, sizeof(optval));
+  {
+    int buf_8mb = 8 * 1024 * 1024;
+    int buf_2mb = 2 * 1024 * 1024;
+    if (setsockopt(srtla_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+      setsockopt(srtla_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+    }
+    if (setsockopt(srtla_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+      setsockopt(srtla_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+    }
+  }
   
 #ifdef _WIN32
   #ifndef IP_UNICAST_IF

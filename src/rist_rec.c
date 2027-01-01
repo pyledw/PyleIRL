@@ -98,6 +98,17 @@ static int init_udp_relay(struct rist_rec_context *ctx, int local_port) {
         return -1;
     }
 
+    {
+        int buf_8mb = 8 * 1024 * 1024;
+        int buf_2mb = 2 * 1024 * 1024;
+        if (setsockopt(ctx->udp_socket, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+            setsockopt(ctx->udp_socket, SOL_SOCKET, SO_SNDBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+        }
+        if (setsockopt(ctx->udp_socket, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_8mb, sizeof(buf_8mb)) != 0) {
+            setsockopt(ctx->udp_socket, SOL_SOCKET, SO_RCVBUF, (const char *)&buf_2mb, sizeof(buf_2mb));
+        }
+    }
+
     memset(&ctx->dest_addr, 0, sizeof(ctx->dest_addr));
     ctx->dest_addr.sin_family = AF_INET;
     ctx->dest_addr.sin_port = htons(local_port);

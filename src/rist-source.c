@@ -34,7 +34,8 @@ static void rist_build_url(const struct media_relay *relay, bool for_vlc, char *
 	if (for_vlc) {
 		snprintf(out_url, out_size, "udp://@127.0.0.1:%d", relay->local_port);
 	} else {
-		snprintf(out_url, out_size, "udp://127.0.0.1:%d?pkt_size=1316&buffer_size=8388608&fifo_size=500000",
+		snprintf(out_url, out_size,
+			 "udp://127.0.0.1:%d?pkt_size=1316&buffer_size=16777216&fifo_size=1000000&overrun_nonfatal=1",
 			 relay->local_port);
 	}
 }
@@ -177,7 +178,14 @@ static void rist_source_update(void *data, obs_data_t *settings)
 
 	int new_latency = (int)obs_data_get_int(settings, "latency");
 	if (new_latency <= 0)
-		new_latency = 2000;
+		new_latency = 4000;
+
+	int new_player_buf = obs_data_has_user_value(settings, "player_buffer_ms")
+				     ? (int)obs_data_get_int(settings, "player_buffer_ms")
+				     : 1500;
+	if (new_player_buf < 100)
+		new_player_buf = 1500;
+	bool player_buf_changed = (context->relay.player_buffer_ms != new_player_buf);
 
 	bool rist_config_changed = false;
 	if (context->relay.latency != new_latency)
@@ -215,7 +223,7 @@ static void rist_source_update(void *data, obs_data_t *settings)
 	pthread_mutex_unlock(&context->relay.media_mutex);
 
 	bool media_restart_needed = (!has_media || context->relay.local_port != new_local_port || engine_changed ||
-				     hw_decode_changed || adaptive_changed);
+				     hw_decode_changed || adaptive_changed || player_buf_changed);
 	bool thread_restart_needed = (context->relay.listen_port != new_listen_port ||
 				      context->relay.local_port != new_local_port || listen_ip_changed ||
 				      rist_config_changed || !context->relay.thread_running);
@@ -236,6 +244,7 @@ static void rist_source_update(void *data, obs_data_t *settings)
 		context->rist_passphrase = new_passphrase ? bstrdup(new_passphrase) : NULL;
 
 		context->relay.latency = new_latency;
+		context->relay.player_buffer_ms = new_player_buf;
 		context->relay.hw_decode = new_hw_decode;
 		context->relay.adaptive_sync = new_adaptive_sync;
 		context->relay.listen_port = new_listen_port;

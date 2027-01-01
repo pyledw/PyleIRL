@@ -31,8 +31,17 @@ static pthread_mutex_t sources_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void srtla_build_url(const struct media_relay *relay, bool for_vlc, char *out_url, size_t out_size)
 {
-	UNUSED_PARAMETER(for_vlc);
-	snprintf(out_url, out_size, "srt://127.0.0.1:%d?mode=listener&latency=%d", relay->local_port, relay->latency);
+	if (for_vlc) {
+		/* VLC's SRT module takes latency in milliseconds */
+		snprintf(out_url, out_size, "srt://127.0.0.1:%d?mode=listener&latency=%d", relay->local_port,
+			 relay->latency);
+	} else {
+		/* FFmpeg libsrt takes latency in microseconds (ms * 1000) */
+		long long latency_us = (long long)(relay->latency > 0 ? relay->latency : 4000) * 1000LL;
+		snprintf(out_url, out_size,
+			 "srt://127.0.0.1:%d?mode=listener&latency=%lld&rcvbuf=16777216&sndbuf=16777216",
+			 relay->local_port, latency_us);
+	}
 }
 
 static const struct media_relay_ops srtla_relay_ops = {
@@ -166,8 +175,15 @@ static void srtla_source_update(void *data, obs_data_t *settings)
 
 	int new_latency = (int)obs_data_get_int(settings, "latency");
 	if (new_latency <= 0)
-		new_latency = 2000;
+		new_latency = 4000;
 	bool latency_changed = (context->relay.latency != new_latency);
+
+	int new_player_buf = obs_data_has_user_value(settings, "player_buffer_ms")
+				     ? (int)obs_data_get_int(settings, "player_buffer_ms")
+				     : 1500;
+	if (new_player_buf < 100)
+		new_player_buf = 1500;
+	bool player_buf_changed = (context->relay.player_buffer_ms != new_player_buf);
 
 	bool new_hw_decode = obs_data_get_bool(settings, "hw_decode");
 	bool hw_decode_changed = (context->relay.hw_decode != new_hw_decode);
@@ -188,7 +204,7 @@ static void srtla_source_update(void *data, obs_data_t *settings)
 	pthread_mutex_unlock(&context->relay.media_mutex);
 
 	bool media_restart_needed = (!has_media || context->relay.local_port != new_local_port || engine_changed ||
-				     hw_decode_changed || adaptive_changed || latency_changed);
+				     hw_decode_changed || adaptive_changed || latency_changed || player_buf_changed);
 	bool thread_restart_needed = (context->relay.listen_port != new_listen_port ||
 				      context->relay.local_port != new_local_port || listen_ip_changed ||
 				      latency_changed || !context->relay.thread_running);
@@ -202,6 +218,7 @@ static void srtla_source_update(void *data, obs_data_t *settings)
 			context->relay.playback_engine = bstrdup(new_engine);
 		}
 		context->relay.latency = new_latency;
+		context->relay.player_buffer_ms = new_player_buf;
 		context->relay.hw_decode = new_hw_decode;
 		context->relay.adaptive_sync = new_adaptive_sync;
 		context->relay.listen_port = new_listen_port;
